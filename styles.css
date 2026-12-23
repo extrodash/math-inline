@@ -6,12 +6,126 @@
   user-select: none;
 }
 
-.is-mobile .math-inline-ghost {
+.cm-content .math-inline-ghost {
   pointer-events: auto;
   cursor: pointer;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cm-content .math-inline-ghost {
+    animation: math-inline-appear 140ms ease-out;
+  }
+}
+
+@keyframes math-inline-appear {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.math-inline-definition,
+.math-inline-reference {
+  color: var(--math-inline-variable-color, #3984e6);
+}
+
+.math-inline-definition {
+  font-weight: 600;
+  text-shadow: 0 0 5px color-mix(in srgb, currentColor 25%, transparent);
+}
+
+.math-inline-sign {
+  color: var(--text-faint);
+}
+
+.math-inline-warning,
+.math-inline-conflict {
+  color: var(--text-warning, var(--color-orange));
+  text-decoration: underline dotted;
+  text-underline-offset: 0.18em;
+}
+
+.cm-tooltip.math-inline-inspect {
+  padding: 4px 9px;
+  max-width: min(28em, 80vw);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--text-normal);
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  box-shadow: var(--shadow-s);
+  font-size: var(--font-ui-small);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
 }
 
 .math-inline-preview {
   font-family: var(--font-text);
   color: var(--text-normal);
+}
+
+/* Variable list: the value on the right, and the plain hint rows. */
+.math-inline-var-value {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.math-inline-var-hint {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.math-inline-variables-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+}
+
+.math-inline-pane-search input {
+  width: 100%;
+}
+
+.math-inline-pane-list {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+button.math-inline-pane-row {
+  display: flex;
+  width: 100%;
+  height: auto;
+  min-height: 36px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  background: transparent;
+  box-shadow: none;
+  text-align: start;
+  white-space: normal;
+  cursor: pointer;
+}
+
+button.math-inline-pane-row:hover {
+  background: var(--background-modifier-hover);
+}
+
+button.math-inline-pane-row:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: -2px;
+}
+
+.math-inline-pane-row .suggestion-content {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.math-inline-pane-row .suggestion-aux {
+  flex-shrink: 0;
+}
+
+.math-inline-pane-empty {
+  padding: 8px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
 }

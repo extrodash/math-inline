@@ -1,5 +1,5 @@
 "use strict";
-// Math Inline 0.2.3 — quick math inside Obsidian. Plain JS, no eval, no AI.
+// Math Inline 0.2.4 — quick math inside Obsidian. Plain JS, no eval, no AI.
 // The engine (top half) has no Obsidian imports so it can be tested in Node.
 
 // =====================================================================
@@ -153,7 +153,8 @@ function wordsToNumber(words) {
 // =====================================================================
 // Tokenizer
 // =====================================================================
-function tokenize(src) {
+// vars (optional) is a variable matcher from createVars(): named values become one "var" token.
+function tokenize(src, vars) {
   const toks = [];
   let i = 0;
   while (i < src.length) {
@@ -162,6 +163,14 @@ function tokenize(src) {
     if (/\s/.test(ch)) { i++; continue; }
     const sp = i === 0 || /\s/.test(src[i - 1]);
     let m;
+    // A known variable name, checked before number words and units so a name always wins.
+    if (vars && /^[\p{L}_]/u.test(ch) && !(i > 0 && /[\p{L}_]/u.test(src[i - 1]))) {
+      const hit = vars.match(src, i);
+      if (hit) {
+        toks.push({ t: hit.conflict ? "conflict" : "var", name: hit.name, val: hit.val, grouped: hit.grouped, decimals: hit.decimals, sp });
+        i += hit.len; continue;
+      }
+    }
     if ((m = rest.match(/^(\d{4})-(\d{2})-(\d{2})(?![\d-])/))) {
       toks.push({ t: "date", d: new Date(+m[1], +m[2] - 1, +m[3]), sp });
       i += m[0].length; continue;
@@ -352,7 +361,7 @@ function parse(toks, opts) {
         continue;
       }
       const t = peek();
-      if (t && ((t.t === "op" && t.o === "(") || (t.t === "word" && (t.lw === "pi" || t.w === "π" || FUNCS1[t.lw] || FUNCSN[t.lw])))) {
+      if (t && (t.t === "var" || (t.t === "op" && t.o === "(") || (t.t === "word" && (t.lw === "pi" || t.w === "π" || FUNCS1[t.lw] || FUNCSN[t.lw])))) {
         ops++; v = mulDiv(v, unary(), false); continue;
       }
       break;
@@ -412,6 +421,7 @@ function parse(toks, opts) {
       return num(number().v, { cur: t.c });
     }
     if (t.t === "num") return quantity();
+    if (t.t === "var") { i++; return { ...t.val }; }
     if (t.t === "date") { i++; return { date: t.d }; }
     if (t.t !== "word") fail();
     const w = t.lw;
@@ -628,8 +638,9 @@ function cutsExpression(prev, first) {
 // Evaluate the text before "=". Takes the longest trailing run of tokens that
 // parses completely and contains a real operation. Silence (null) beats a wrong answer.
 function evaluateBefore(text, o = {}) {
-  const all = tokenize(text);
-  if (!all.length) return null;
+  const all = tokenize(text, o.vars);
+  // Never answer just the tail of "rate + 2 * 3" if rate has competing values.
+  if (!all.length || all.some((t) => t.t === "conflict")) return null;
   for (let k = Math.max(0, all.length - 60); k < all.length; k++) {
     const t0 = all[k];
     if (t0.t === "junk") continue;
@@ -643,11 +654,14 @@ function evaluateBefore(text, o = {}) {
     let res;
     try { res = parse(all.slice(k), o); } catch (e) { continue; }
     if (k > 0 && cutsExpression(all[k - 1], t0)) return null; // "two hundred and five plus one" must not become "five plus one"
-    if (!res.ops) return null; // longest parse is a bare value
     const slice = all.slice(k);
+    // A lone variable ("rent =") shows its value when allowBare is set; any other bare value stays silent.
+    const bareVar = !!o.allowBare && slice.length === 1 && slice[0].t === "var";
+    if (!res.ops && !bareVar) return null; // longest parse is a bare value
     // Words in, words out: spelled only when every number in the expression was written as a word.
-    const words = slice.some((t) => t.t === "num") && slice.every((t) => t.t !== "num" || t.words);
-    const s = formatValue(res.v, { ...o, words, grouped: slice.some((t) => t.grouped), hadDecimals: slice.some((t) => t.decimals) });
+    // A variable always gives digits.
+    const words = slice.some((t) => t.t === "num") && slice.every((t) => t.t !== "num" || t.words) && !slice.some((t) => t.t === "var");
+    const s = formatValue(res.v, { ...o, words, keepPct: bareVar, grouped: slice.some((t) => t.grouped), hadDecimals: slice.some((t) => t.decimals) });
     return s == null || s.includes("NaN") ? null : s;
   }
   return null;
@@ -734,7 +748,447 @@ function summarize(op, cells, o = {}) {
   }
 }
 
-const engine = { tokenize, matchTrigger, evaluateBefore, parseCell, summarize, formatValue, SUMMARY_OPS };
+// =====================================================================
+// Variables: "rent = 1200 + 300" names a value, "rent * 12=" uses it, in any note.
+// Pure (no Obsidian imports) so it can be tested in Node.
+//
+// A definition is a line that starts with a name, then "=", then a value or expression.
+// The name may follow a list bullet, checkbox or quote marker, and may start with "@" ("@rent = 1200"). Names are case-insensitive and
+// may hold up to four words ("monthly rent"). Text after a second "=" or "equals" is the shown
+// result and is ignored, so "rent = 1200 + 300 = 1500" still defines rent.
+//
+// Lookup order: a definition in the same note first (the nearest one above the line using it,
+// else the first below), then other notes. If other notes disagree, the name is ambiguous and
+// shows nothing (silence beats a wrong answer).
+// =====================================================================
+const NAME_SRC = "[\\p{L}_][\\p{L}\\p{N}_]*(?: [\\p{L}\\p{N}_]+){0,3}";
+const LINE_PREFIX_SRC = "(?:>\\s*)*(?:(?:[-*+]|\\d+[.)])\\s+(?:\\[.\\]\\s+)?)?";
+const DEF_RE = new RegExp(`^\\s*${LINE_PREFIX_SRC}@?(${NAME_SRC})\\s*=(?![=<>])\\s*(.+?)\\s*$`, "u");
+const NAME_NO_IS_SRC = "[\\p{L}_][\\p{L}\\p{N}_]*(?: (?!is\\b)[\\p{L}\\p{N}_]+){0,3}";
+const DEF_IS_RE = new RegExp(`^\\s*${LINE_PREFIX_SRC}@?(${NAME_NO_IS_SRC})\\s+is\\s+(.+?)\\s*$`, "iu");
+const DEF_START_RE = new RegExp(`^\\s*${LINE_PREFIX_SRC}@?(${NAME_SRC})\\s*$`, "u");
+const BLANK_START_RE = new RegExp(`^\\s*${LINE_PREFIX_SRC}$`, "u");
+const NAME_CHAR_RE = /[\p{L}\p{N}_]/u;
+
+// Words that already mean something to the parser. A variable may not use one of these as its whole name.
+const RESERVED = new Set([
+  ...Object.keys(U).map((k) => k.toLowerCase()), ...Object.keys(FUNCS1), ...Object.keys(FUNCSN),
+  ...NUM_WORD.keys(), ...NUM_SCALE_W.keys(), ...Object.keys(SCALE).map((k) => k.toLowerCase()),
+  ...MONTHS, ...MONTHS_FULL, "sept", ...ADD_WORDS, ...SUB_WORDS, ...MUL_WORDS.flat(), ...DIV_WORDS.flat(),
+  "pi", "today", "tomorrow", "yesterday", "of", "off", "on", "in", "to", "as", "into", "percent", "squared",
+  "cubed", "power", "the", "root", "cube", "square", "negative", "point", "and", "by", "x", "until", "since",
+  "till", "is", "equal", "equals", "fl", "m",
+]);
+
+// A name may not be, or start with, a word the parser reads. Starting with one would let the name
+// swallow a phrase such as "cube root of 27" or "divide by".
+const isReservedName = (key) => RESERVED.has(key) || RESERVED.has(key.split(" ")[0]);
+
+function reservedMeaning(word) {
+  if (MONTHS.includes(word) || MONTHS_FULL.includes(word) || word === "sept") return "a month";
+  if (isNumberWord(word)) return "a number";
+  if (Object.keys(U).some((u) => u.toLowerCase() === word)) return "a unit";
+  if (FUNCS1[word] || FUNCSN[word]) return "a function";
+  if (["today", "tomorrow", "yesterday"].includes(word)) return "a date";
+  return "part of a calculation";
+}
+
+// {name, key, expr} for a line like "rent = 1200 + 300", else null. Does not check that expr is valid.
+// With o.isDefs, "rent is 1200" defines too ("=" is tried first).
+function parseDefinition(line, o = {}, lineNumber = 0) {
+  let m = line.includes("=") ? line.match(DEF_RE) : null;
+  const viaEquals = !!m;
+  if (!m && o.isDefs && /\bis\b/i.test(line)) m = line.match(DEF_IS_RE);
+  if (!m) return null;
+  const name = m[1], key = name.toLowerCase();
+  const expr = m[2].split(/=|\bequals?\b|\bis\b/i)[0].trim();
+  if (!expr) return null;
+  if (name.length > 40 || isReservedName(key)) {
+    // Don't flag ordinary sentences or worked sums like "one plus two = three".
+    if (o.warnings && (viaEquals || evaluateExpression(expr)) && evaluateBefore(name) == null) {
+      const first = name.split(" ")[0];
+      const warning = isReservedName(key)
+        ? `“${first}” is ${reservedMeaning(first.toLowerCase())}. Start the name with another word.`
+        : "Use 40 characters or fewer for a variable name.";
+      o.warnings.set(lineNumber, { name, warning });
+    }
+    return null;
+  }
+  return { name, key, expr };
+}
+
+// True when the text before a trailing "=" is just a name at the start of a line ("rent ="),
+// which means the user is writing a definition, so no answer should show.
+function isDefinitionStart(text) {
+  const m = text.match(DEF_START_RE);
+  return !!m && !isReservedName(m[1].toLowerCase()) && m[1].length <= 40;
+}
+
+// True when only a list marker, quote marker or spaces come before this point in the line.
+const isLineStart = (before) => BLANK_START_RE.test(before);
+
+// Definitions from a table. The first column holds names. The value is in the first column to its right
+// where most filled cells are single values (so a text "Note" column is passed over). Rows with a name that
+// is not a valid name, or a value that is not a value, are skipped, as are summary rows.
+// block is [{text, line}] for consecutive table lines.
+function tableDefinitions(block) {
+  const rows = block.map((b) => b.text);
+  let h = -1;
+  for (let i = 0; i < rows.length - 1; i++) if (DELIM_RE.test(rows[i + 1]) && !DELIM_RE.test(rows[i])) { h = i; break; }
+  if (h < 0) return [];
+  const clean = (t) => (t || "").replace(/\*\*|__|~~|`/g, "").trim();
+  const body = [];
+  for (let i = h + 2; i < rows.length; i++) {
+    if (DELIM_RE.test(rows[i])) continue;
+    const cells = splitRow(rows[i]);
+    if (LABEL_RE.test(cells[0] || "")) continue;
+    body.push({ cells, line: block[i].line });
+  }
+  const width = splitRow(rows[h]).length;
+  for (let c = 1; c < width; c++) {
+    const filled = body.map((r) => clean(r.cells[c])).filter((t) => t && t !== "—");
+    const ok = filled.filter((t) => parseCell(t)).length;
+    if (!ok || ok * 2 <= filled.length) continue;
+    const defs = [];
+    for (const r of body) {
+      const name = clean(r.cells[0]), expr = clean(r.cells[c]);
+      const d = name && expr ? parseDefinition(name + " = 1") : null;
+      if (d && d.name === name && parseCell(expr)) defs.push({ name: d.name, key: d.key, expr, line: r.line });
+    }
+    return defs;
+  }
+  return [];
+}
+
+// Every definition in a note's text: [{name, key, expr, line}] with a 0-based line.
+// Covers "name = value" lines (and "name is value" with o.isDefs) and tables with names in the first column.
+// Frontmatter, fenced code and $$ math blocks are skipped.
+function scanDefinitions(text, o = {}) {
+  const defs = [];
+  const lines = text.split(/\r?\n/);
+  let fence = null, front = false, math = false, block = [];
+  const flush = () => { if (block.length) defs.push(...tableDefinitions(block)); block = []; };
+  for (let n = 0; n < lines.length; n++) {
+    const line = lines[n];
+    if (n === 0 && line.trim() === "---") { front = true; continue; }
+    if (front) { if (/^(---|\.\.\.)\s*$/.test(line)) front = false; continue; }
+    const f = line.match(/^\s*(`{3,}|~{3,})/);
+    if (f) { flush(); if (!fence) fence = f[1][0]; else if (f[1][0] === fence) fence = null; continue; }
+    if (fence) continue;
+    const dollars = (line.match(/\$\$/g) || []).length;
+    if (dollars) { flush(); if (dollars % 2) math = !math; continue; }
+    if (math) continue;
+    if (o.visibleLines) o.visibleLines.add(n);
+    if (line.includes("|") && line.trim()) { block.push({ text: line, line: n }); continue; }
+    flush();
+    const d = parseDefinition(line, o, n);
+    if (d) defs.push({ ...d, line: n });
+  }
+  flush();
+  return defs;
+}
+
+// Whole-text evaluation: the text must be one complete expression. Returns {val, grouped, decimals} or null.
+function evaluateExpression(text, o = {}) {
+  const toks = tokenize(text, o.vars);
+  if (!toks.length) return null;
+  let res;
+  try { res = parse(toks, o); } catch (e) { return null; }
+  const v = res.v;
+  if (!v.date && !isFinite(v.v)) return null;
+  return { val: v, grouped: toks.some((t) => t.grouped), decimals: toks.some((t) => t.decimals) };
+}
+
+// A variable's value as text, e.g. "1,500", "$1,200", "8%", "5 km".
+function formatVariable(res, o = {}) {
+  return formatValue(res.val, {
+    maxDecimals: o.maxDecimals, formatDate: o.formatDate, grouped: res.grouped, hadDecimals: res.decimals, keepPct: true,
+  });
+}
+
+// How many leading folders two note paths share ("A/B/x.md" and "A/C/y.md" share 1).
+function sharedFolders(a, b) {
+  const fa = a.split("/").slice(0, -1), fb = b.split("/").slice(0, -1);
+  let n = 0;
+  while (n < fa.length && n < fb.length && fa[n] === fb[n]) n++;
+  return n;
+}
+
+function sameValue(a, b) {
+  if (!!a.date !== !!b.date) return false;
+  if (a.date) return +a.date === +b.date;
+  const kind = (x) => `${x.unit ? x.unit.sym : ""}|${x.cur || ""}|${!!x.pct}|${!!x.asPct}`;
+  if (kind(a) !== kind(b)) return false;
+  return Math.abs(a.v - b.v) <= 1e-9 * Math.max(1, Math.abs(a.v), Math.abs(b.v));
+}
+
+// Definitions found in every note, by note path. Plain data, so the plugin can update one note at a time.
+class VariableIndex {
+  constructor() { this.files = new Map(); this.keys = new Map(); this.version = 0; this._first = null; }
+  set(path, defs) {
+    this.delete(path);
+    if (!defs.length) return;
+    this.files.set(path, defs);
+    for (const d of defs) {
+      let s = this.keys.get(d.key);
+      if (!s) this.keys.set(d.key, (s = new Set()));
+      s.add(path);
+    }
+    this.version++; this._first = null;
+  }
+  delete(path) {
+    const old = this.files.get(path);
+    if (!old) return;
+    this.files.delete(path);
+    for (const d of old) {
+      const s = this.keys.get(d.key);
+      if (s) { s.delete(path); if (!s.size) this.keys.delete(d.key); }
+    }
+    this.version++; this._first = null;
+  }
+  clear() { this.files.clear(); this.keys.clear(); this.version++; this._first = null; }
+  // first word -> names starting with it, longest first, so "monthly rent" is tried before "monthly".
+  byFirst() {
+    if (!this._first) {
+      const m = new Map();
+      for (const key of this.keys.keys()) {
+        const w = key.split(" ")[0];
+        if (!m.has(w)) m.set(w, []);
+        m.get(w).push(key);
+      }
+      for (const list of m.values()) list.sort((a, b) => b.length - a.length);
+      this._first = m;
+    }
+    return this._first;
+  }
+}
+
+// Builds the lookup for one place in one note.
+//   index       VariableIndex of all notes (may be null)
+//   localPath   path of the note being edited; its stored copy is ignored in favor of localDefs
+//   localDefs   fresh definitions from the editor text of that note
+//   useOthers   false limits lookup to the note itself
+//   fromLine    0-based line of the expression, so definitions above it win
+// Returns { empty, vars, resolve, list, entries }. `vars` goes to tokenize()/evaluateBefore().
+function createVars({ index = null, localPath = null, localDefs = [], useOthers = true, fromLine = Infinity } = {}) {
+  const other = useOthers ? index : null;
+  const cache = new Map(), busy = new Set(), merged = new Map(), conflicts = new Map();
+  const groupedDefs = new WeakMap();
+  let localFirst = null;
+
+  const firstOf = () => {
+    if (!localFirst) {
+      localFirst = new Map();
+      for (const d of localDefs) {
+        const w = d.key.split(" ")[0];
+        if (!localFirst.has(w)) localFirst.set(w, new Set());
+        localFirst.get(w).add(d.key);
+      }
+    }
+    return localFirst;
+  };
+  const candidates = (first) => {
+    let list = merged.get(first);
+    if (!list) {
+      list = [...new Set([...(other ? other.byFirst().get(first) || [] : []), ...(firstOf().get(first) || [])])];
+      list.sort((a, b) => b.length - a.length);
+      merged.set(first, list);
+    }
+    return list;
+  };
+
+  // Value of one definition, worked out in the scope of the note that holds it. Cycles give null.
+  function evalDef(d, homeDefs, homePath) {
+    if (cache.has(d)) return cache.get(d);
+    if (busy.has(d) || busy.size >= 100) return null;
+    busy.add(d);
+    const scope = { defs: homeDefs, path: homePath, fromLine: d.line };
+    const res = evaluateExpression(d.expr, { vars: scopeVars(scope) });
+    busy.delete(d);
+    cache.set(d, res);
+    return res;
+  }
+
+  // The definition of `key` that applies at scope.fromLine: nearest above, else first below. Skips ones that fail.
+  function pick(defs, key, fromLine, homePath) {
+    // Many visible names may refer to one long note. Group its definitions only once per lookup.
+    let groups = groupedDefs.get(defs);
+    if (!groups) {
+      groups = new Map();
+      for (const d of defs) {
+        if (!groups.has(d.key)) groups.set(d.key, []);
+        groups.get(d.key).push(d);
+      }
+      groupedDefs.set(defs, groups);
+    }
+    const same = groups.get(key);
+    if (!same) return null;
+    const order = [
+      ...same.filter((d) => d.line < fromLine).sort((a, b) => b.line - a.line),
+      ...same.filter((d) => d.line > fromLine).sort((a, b) => a.line - b.line),
+    ];
+    for (const d of order) {
+      const res = evalDef(d, defs, homePath);
+      if (res) return { def: d, res };
+    }
+    return null;
+  }
+
+  // {status:"ok", ...} | {status:"conflict", paths} | null
+  function resolve(key, scope) {
+    if (scope.defs) {
+      const hit = pick(scope.defs, key, scope.fromLine, scope.path);
+      if (hit) return { status: "ok", ...hit.res, def: hit.def, path: scope.path, local: true };
+    }
+    if (!other) return null;
+    const hits = [];
+    const paths = new Set(other.keys.get(key));
+    if (localPath && firstOf().get(key.split(" ")[0])?.has(key)) paths.add(localPath);
+    for (const p of paths) {
+      if (p === scope.path) continue;
+      const hit = pick(p === localPath ? localDefs : other.files.get(p), key, Infinity, p);
+      if (hit) hits.push({ p, ...hit });
+    }
+    if (!hits.length) return null;
+    // Closeness breaks ties: notes sharing more of the folder path with this note win over farther ones.
+    let pool = hits;
+    if (scope.path) {
+      const best = Math.max(...hits.map((h) => sharedFolders(scope.path, h.p)));
+      pool = hits.filter((h) => sharedFolders(scope.path, h.p) === best);
+    }
+    if (pool.some((h) => !sameValue(h.res.val, pool[0].res.val))) {
+      const options = pool.map((h) => ({ path: h.p, def: h.def, val: h.res.val, grouped: h.res.grouped, decimals: h.res.decimals }));
+      return { status: "conflict", name: pool[0].def.name, paths: pool.map((h) => h.p), options };
+    }
+    return { status: "ok", ...pool[0].res, def: pool[0].def, path: pool[0].p, local: false, count: pool.length };
+  }
+
+  // Share longest-name matching between calculation and editor decorations.
+  function lookup(src, i, scope) {
+    const w = src.slice(i).match(/^[\p{L}_][\p{L}\p{N}_]*/u);
+    if (!w) return null;
+    for (const key of candidates(w[0].toLowerCase())) {
+      const name = src.slice(i, i + key.length);
+      if (name.toLowerCase() !== key || NAME_CHAR_RE.test(src.charAt(i + key.length))) continue;
+      const result = resolve(key, scope);
+      if (result) return { name, result };
+    }
+    return null;
+  }
+
+  function scopeVars(scope) {
+    return {
+      match(src, i) {
+        const hit = lookup(src, i, scope);
+        if (!hit) return null;
+        const { name, result: r } = hit;
+        if (r.status === "conflict") {
+          conflicts.set(name.toLowerCase(), r);
+          return { name, len: name.length, conflict: true };
+        }
+        return { name, len: name.length, val: r.val, grouped: r.grouped, decimals: r.decimals };
+      },
+    };
+  }
+
+  const cursor = { defs: localDefs, path: localPath, fromLine };
+  const allKeys = () => {
+    const keys = new Set(localDefs.map((d) => d.key));
+    if (other) for (const k of other.keys.keys()) keys.add(k);
+    return keys;
+  };
+
+  return {
+    empty: !localDefs.length && !(other && other.keys.size),
+    vars: scopeVars(cursor),
+    // Names met while reading an expression that notes disagree on: [{name, paths, options}].
+    conflicts: () => [...conflicts.values()],
+    resolve: (key) => resolve(key, cursor),
+    lookup: (text, at, line) => lookup(text, at, { ...cursor, fromLine: line }),
+    valueOfDefinition: (d) => evalDef(d, localDefs, localPath),
+    // One row per name as seen from the cursor: the list shown when picking a variable.
+    list() {
+      const rows = [];
+      for (const key of allKeys()) {
+        const r = resolve(key, cursor);
+        if (r) rows.push({ key, name: r.status === "ok" ? r.def.name : r.name, ...r });
+      }
+      return rows;
+    },
+    // One row per (name, note), for browsing the whole vault. `conflict` marks names whose notes disagree.
+    entries() {
+      const rows = [];
+      const add = (key, defs, path) => {
+        const hit = pick(defs, key, Infinity, path);
+        if (hit) rows.push({ key, name: hit.def.name, path, line: hit.def.line, expr: hit.def.expr, ...hit.res, conflict: false });
+      };
+      for (const key of new Set(localDefs.map((d) => d.key))) add(key, localDefs, localPath);
+      if (other) {
+        for (const [key, paths] of other.keys) for (const p of paths) if (p !== localPath) add(key, other.files.get(p), p);
+      }
+      const byKey = new Map();
+      for (const r of rows) { if (!byKey.has(r.key)) byKey.set(r.key, []); byKey.get(r.key).push(r); }
+      for (const group of byKey.values()) {
+        if (group.some((r) => !sameValue(r.val, group[0].val))) for (const r of group) r.conflict = true;
+      }
+      return rows;
+    },
+  };
+}
+// A definition displays its own result. References on the same line see the previous value.
+// Positions are UTF-16 offsets, like CodeMirror's. Decorations never change the note.
+function variableTokens(text, line, scope, definition, warning, opts = {}) {
+  if (!text || /^\s*#{1,6}\s/.test(text)) return [];
+  const tokens = [];
+  const label = warning || definition;
+  let start = 0;
+  if (label) {
+    const from = text.indexOf(label.name);
+    if (from >= 0) {
+      const to = from + label.name.length;
+      const value = definition && scope.valueOfDefinition(definition);
+      const sign = text.slice(to).match(/^\s*(=|is\b)/i);
+      // An unresolved "name is prose" isn't a mathematical definition.
+      if (warning || value || sign?.[1] === "=") {
+        const message = warning ? warning.warning : value ? formatVariable(value, opts) : "No value yet";
+        tokens.push({ from, to, kind: warning ? "warning" : "definition", message });
+        start = to;
+        if (sign) {
+          start += sign[0].length;
+          tokens.push({ from: to, to: start, kind: "sign" });
+        }
+      }
+    }
+  }
+  if (scope.empty) return tokens;
+  const words = /`[^`]*`|[\p{L}_][\p{L}\p{N}_]*/gu;
+  words.lastIndex = start;
+  let word;
+  while ((word = words.exec(text))) {
+    if (word[0].startsWith("`")) continue;
+    const from = word.index;
+    const hit = scope.lookup(text, from, line);
+    if (!hit) continue;
+    const to = from + hit.name.length;
+    const r = hit.result, conflict = r.status === "conflict";
+    const message = conflict
+      ? r.options.map((v) => formatVariable(v, opts) + " (" + v.path.replace(/\.md$/i, "") + ")").join(" or ")
+      : formatVariable(r, opts);
+    tokens.push({ from, to, kind: conflict ? "conflict" : "reference", message });
+    words.lastIndex = to;
+  }
+  return tokens;
+}
+
+function spacedName(name, left, right) {
+  return (NAME_CHAR_RE.test(left) ? " " : "") + name + (NAME_CHAR_RE.test(right) ? " " : "");
+}
+
+const engine = {
+  tokenize, matchTrigger, evaluateBefore, parseCell, summarize, formatValue, SUMMARY_OPS,
+  variableTokens, spacedName,
+  parseDefinition, isDefinitionStart, isLineStart, scanDefinitions, evaluateExpression, formatVariable, VariableIndex, createVars,
+};
 
 // =====================================================================
 // Markdown table helpers (pure; work on a getLine(n) function)
@@ -850,12 +1304,15 @@ try { obs = require("obsidian"); } catch (e) { obs = null; }
 if (!obs) {
   module.exports = { engine, tables }; // Node tests
 } else {
-  const { Plugin, PluginSettingTab, Setting, SuggestModal, Platform, setIcon, moment } = obs;
-  const { ViewPlugin, Decoration, WidgetType, keymap } = require("@codemirror/view");
-  const { Prec, Annotation, Transaction } = require("@codemirror/state");
+  const { Plugin, ItemView, PluginSettingTab, Setting, SuggestModal, EditorSuggest, TFile, Platform, setIcon, moment, editorInfoField } = obs;
+  const { ViewPlugin, Decoration, WidgetType, keymap, showTooltip } = require("@codemirror/view");
+  const { Prec, Annotation, Transaction, StateField, StateEffect } = require("@codemirror/state");
   const { syntaxTree } = require("@codemirror/language");
 
   const DEFAULTS = {
+    showResultsInline: true,
+    highlightVariables: true,
+    variableColor: "#3984e6",
     ghostColor: "faint",
     ghostCustomColor: "#888888",
     ghostItalic: true,
@@ -864,9 +1321,22 @@ if (!obs) {
     dateFormat: "YYYY-MM-DD",
     autoUpdateSummaries: true,
     isTrigger: true,
+    variables: true,
+    sharedVariables: true,
+    variableTrigger: "@",
   };
 
   const selfEdit = Annotation.define();
+  const refreshMath = StateEffect.define();
+  const setInspection = StateEffect.define();
+  const inspection = StateField.define({
+    create: () => null,
+    update(value, tr) {
+      for (const e of tr.effects) if (e.is(setInspection)) return e.value;
+      return tr.docChanged || tr.selection ? null : value;
+    },
+    provide: (field) => showTooltip.from(field),
+  });
 
   function inCode(state, pos) {
     for (let node = syntaxTree(state).resolveInner(pos, -1); node; node = node.parent) {
@@ -876,10 +1346,11 @@ if (!obs) {
   }
 
   function solve(state, plugin) {
+    if (!plugin.settings.showResultsInline || state.readOnly || state.selection.ranges.length !== 1) return null;
     const sel = state.selection.main;
     if (!sel.empty) return null;
     const line = state.doc.lineAt(sel.head);
-    const before = line.text.slice(0, sel.head - line.from);
+    const before = line.text.slice(Math.max(0, sel.head - line.from - 400), sel.head - line.from);
     const after = line.text.slice(sel.head - line.from);
     if (!/^\s*(\|.*)?$/.test(after)) return null;
     // Trigger: a trailing "=", the word "equals"/"equal", or "is" (when enabled).
@@ -887,11 +1358,23 @@ if (!obs) {
     if (!m) return null;
     if (inCode(state, sel.head)) return null;
     const s = plugin.settings;
+    // "rent =" at the start of a line begins a definition, so no answer shows while it is being written.
+    // Plain math such as "five plus five =" still answers, so this only stops a lone variable from showing.
+    const viaEquals = /=\s*$/.test(m[0]);
+    const defStart = s.variables && viaEquals && isDefinitionStart(m[1]);
+    const cv = s.variables ? plugin.varsAt(state, line.number - 1) : null;
     const res = evaluateBefore(m[1].split("|").pop(), {
       maxDecimals: s.maxDecimals,
       formatDate: (d) => moment(d).format(s.dateFormat || "YYYY-MM-DD"),
+      vars: cv ? cv.vars : null,
+      allowBare: !defStart && (viaEquals || /\bequals?\s*$/i.test(m[0])), // "Cost: rent =" shows the value; "the rent is" stays quiet
     });
-    if (res == null) return null;
+    if (res == null) {
+      // Say why nothing showed when notes disagree on a name used here.
+      const clash = cv ? cv.conflicts()[0] : null;
+      if (clash) plugin.setStatus(`“${clash.name}” differs between ${clash.paths.map((p) => p.replace(/\.md$/i, "")).join(" and ")}. Type ${s.variableTrigger}${clash.name} to pick one.`, 6000);
+      return null;
+    }
     return { text: (m[2].length ? "" : " ") + res, pos: sel.head };
   }
 
@@ -931,14 +1414,148 @@ if (!obs) {
     constructor(hit) { super(); this.hit = hit; }
     eq(o) { return o.hit.text === this.hit.text && o.hit.pos === this.hit.pos; }
     toDOM(view) {
-      const el = document.createElement("span");
+      const el = view.dom.ownerDocument.createElement("span");
       el.className = "math-inline-ghost";
       el.textContent = this.hit.text;
       el.setAttribute("aria-hidden", "true");
-      if (Platform.isMobile) el.addEventListener("pointerdown", (e) => { e.preventDefault(); accept(view, this.hit); });
+      el.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || view.state.readOnly) return;
+        e.preventDefault();
+        accept(view, this.hit);
+        view.focus();
+      });
       return el;
     }
-    ignoreEvent() { return !Platform.isMobile; }
+    ignoreEvent() { return true; }
+  }
+
+  // Only decorate the visible lines. A selection change can reuse their values and ranges.
+  class VariableView {
+    constructor(view, plugin) {
+      this.view = view;
+      this.plugin = plugin;
+      this.rebuild();
+      this.inspect();
+      if (!Platform.isMobile) {
+        // Native drag copies a name, never the value or the whole definition.
+        this.mouse = (e) => {
+          if (e.button === 0 && !e.shiftKey && this.dragTarget(e)) e.stopPropagation();
+        };
+        this.drag = (e) => {
+          const target = this.dragTarget(e);
+          if (!target || !e.dataTransfer) return;
+          e.stopPropagation();
+          this.dragName = target.dataset.mathName;
+          e.dataTransfer.setData("text/plain", this.dragName);
+          e.dataTransfer.effectAllowed = "copy";
+        };
+        this.end = () => { this.dragName = null; };
+        this.drop = (e) => {
+          if (!this.dragName) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const name = this.dragName;
+          this.end();
+          const at = view.posAtCoords({ x: e.clientX, y: e.clientY });
+          if (at == null || view.state.readOnly || inCode(view.state, at)) return;
+          const line = view.state.doc.lineAt(at), ch = at - line.from;
+          if (line.text.includes("|")) return;
+          const text = spacedName(name, line.text.charAt(ch - 1), line.text.charAt(ch));
+          view.dispatch({ changes: { from: at, insert: text }, selection: { anchor: at + text.length }, userEvent: "input.drop" });
+          view.focus();
+        };
+        this.over = (e) => {
+          if (!this.dragName || !e.dataTransfer) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+        };
+        this.events = { mousedown: this.mouse, dragstart: this.drag, dragover: this.over, dragend: this.end, drop: this.drop };
+        for (const [type, handler] of Object.entries(this.events)) view.contentDOM.addEventListener(type, handler, true);
+      }
+    }
+
+    dragTarget(e) {
+      if (!this.view.state.selection.main.empty || this.view.state.readOnly) return null;
+      return e.target.closest?.("[data-math-name]");
+    }
+
+    rebuild() {
+      this.tokens = [];
+      this.decorations = Decoration.none;
+      const { view, plugin } = this, { state } = view, { doc } = state;
+      const s = plugin.settings;
+      if (!s.variables || !s.highlightVariables) return;
+      const info = editorInfoField && state.field(editorInfoField, false);
+      const nc = plugin.noteContext(info?.file, doc);
+      if (nc.nested) return;
+      const data = plugin.analysisOf(doc);
+      const scope = createVars({ index: plugin.index, localPath: nc.path, localDefs: data.defs, useOthers: s.sharedVariables });
+      if (scope.empty && !data.warnings.size) return;
+      const ranges = [], opts = plugin.fmtOpts();
+      let last = 0;
+      for (const { from, to } of view.visibleRanges) {
+        const end = doc.lineAt(to).number;
+        for (let n = Math.max(last + 1, doc.lineAt(from).number); n <= end; n++) {
+          last = n;
+          const i = n - 1;
+          if (!data.visibleLines.has(i)) continue;
+          const line = doc.line(n);
+          const hits = variableTokens(line.text, i, scope, data.byLine.get(i), data.warnings.get(i), opts);
+          for (const hit of hits) {
+            const a = line.from + hit.from, b = line.from + hit.to;
+            if (inCode(state, a + 1)) continue;
+            const attributes = {};
+            if (hit.message) {
+              this.tokens.push({ ...hit, from: a, to: b, line: n });
+              attributes.title = hit.message;
+              if (!Platform.isMobile && hit.kind !== "warning" && !state.readOnly) {
+                attributes.draggable = "true";
+                attributes["data-math-name"] = line.text.slice(hit.from, hit.to);
+              }
+            }
+            ranges.push(Decoration.mark({ class: "math-inline-" + hit.kind, attributes }).range(a, b));
+          }
+        }
+      }
+      this.decorations = Decoration.set(ranges, true);
+    }
+
+    inspect() {
+      const { view } = this, { state } = view, sel = state.selection.main;
+      const line = state.doc.lineAt(sel.head).number;
+      const hit = view.hasFocus && sel.empty && state.selection.ranges.length === 1 && !view.composing &&
+        (this.tokens.find((t) => t.from <= sel.head && sel.head <= t.to) ||
+         this.tokens.find((t) => t.line === line && t.kind === "warning"));
+      const current = state.field(inspection, false);
+      clearTimeout(this.tipTimer);
+      if (!hit && !current) return;
+      // Publish after the view update. The editor owns placement, scrolling and cleanup.
+      this.tipTimer = setTimeout(() => {
+        if (!view.dom.isConnected || view.state.doc !== state.doc || view.state.selection.main.head !== sel.head) return;
+        const tip = hit && view.hasFocus ? {
+          pos: hit.from, end: hit.to, above: true, arrow: true,
+          create() {
+            const dom = view.dom.ownerDocument.createElement("div");
+            dom.className = "math-inline-inspect";
+            dom.textContent = hit.message;
+            return { dom };
+          },
+        } : null;
+        view.dispatch({ effects: setInspection.of(tip) });
+      }, hit ? 80 : 0);
+    }
+
+    update(u) {
+      const redraw = u.docChanged || u.viewportChanged || syntaxTree(u.startState) !== syntaxTree(u.state) ||
+        u.transactions.some((tr) => tr.effects.some((e) => e.is(refreshMath)));
+      if (redraw) this.rebuild();
+      if (redraw || u.selectionSet || u.focusChanged) this.inspect();
+    }
+
+    destroy() {
+      clearTimeout(this.tipTimer);
+      for (const [type, handler] of Object.entries(this.events || {})) this.view.contentDOM.removeEventListener(type, handler, true);
+    }
   }
 
   class SummaryModal extends SuggestModal {
@@ -991,6 +1608,235 @@ if (!obs) {
     }
   }
 
+  const noteName = (path) => (path || "").split("/").pop().replace(/\.md$/i, "");
+  const sameDefs = (a, b) => a.length === b.length && a.every((d, i) => d.name === b[i].name && d.line === b[i].line && d.expr === b[i].expr);
+
+  // Inline list that opens when the variable key (@ by default) is typed, like the [[ link picker.
+  // Pick a name to insert it. On an empty line, typing a new name offers to start a definition.
+  class VariableSuggest extends EditorSuggest {
+    constructor(plugin) {
+      super(plugin.app);
+      this.plugin = plugin;
+      this.setInstructions([
+        { command: "↑↓", purpose: "to navigate" },
+        { command: "↵", purpose: "to insert" },
+        { command: "esc", purpose: "to dismiss" },
+      ]);
+    }
+    onTrigger(cursor, editor) {
+      const s = this.plugin.settings;
+      if (!s.variables) return null;
+      const line = editor.getLine(cursor.line);
+      const before = line.slice(0, cursor.ch);
+      const at = before.lastIndexOf(s.variableTrigger);
+      if (at < 0) return null;
+      if (at > 0 && /[\p{L}\p{N}_]/u.test(before[at - 1])) return null; // name@example.com is not a trigger
+      const query = before.slice(at + 1);
+      if (!/^[\p{L}\p{N}_ ]{0,40}$/u.test(query) || /  /.test(query)) return null;
+      const cm = editor.cm;
+      if (cm && inCode(cm.state, cm.state.doc.line(cursor.line + 1).from + at)) return null;
+      return { start: { line: cursor.line, ch: at }, end: cursor, query };
+    }
+    getSuggestions(ctx) {
+      const plugin = this.plugin;
+      const { rows, nested } = plugin.variableRows(ctx.editor, ctx.file, ctx.start.line);
+      const inTable = nested || !!plugin.tableAt(ctx.editor);
+      const q = ctx.query.trim().toLowerCase();
+      const items = [];
+      rows
+        .filter((r) => !q || r.key.includes(q))
+        .sort((a, b) => (b.key.startsWith(q) - a.key.startsWith(q)) || (!!b.local - !!a.local) || a.key.localeCompare(b.key))
+        .forEach((r) => {
+          // A name the notes disagree on gets one row per note. Picking one writes that value into this note.
+          if (r.status === "conflict") r.options.forEach((option) => items.push({ type: "choice", row: r, option, literal: inTable }));
+          else items.push({ type: "variable", row: r });
+        });
+      // Names can only be defined at the start of a line, so that is the only place a new one is offered.
+      const atStart = !inTable && isLineStart(ctx.editor.getLine(ctx.start.line).slice(0, ctx.start.ch));
+      const name = ctx.query.trim();
+      if (atStart && name && !rows.some((r) => r.key === name.toLowerCase() && r.local) && parseDefinition(name + " = 0")) {
+        items.push({ type: "create", name });
+      }
+      if (!items.length && !q) items.push({ type: "hint" });
+      return items;
+    }
+    renderSuggestion(item, el) {
+      if (item.type === "hint") {
+        el.createDiv({ cls: "math-inline-var-hint", text: "No variables yet. Type a name, then = and a value, like rent = 1200." });
+        return;
+      }
+      if (item.type === "create") {
+        el.createDiv({ text: `Name a new value “${item.name}”` });
+        el.createDiv({ cls: "math-inline-var-hint", text: "Then type = and a number or equation." });
+        return;
+      }
+      const r = item.row;
+      el.addClass("mod-complex");
+      const content = el.createDiv("suggestion-content");
+      content.createDiv({ cls: "suggestion-title", text: r.name });
+      const aux = el.createDiv("suggestion-aux");
+      if (item.type === "choice") {
+        content.createDiv({ cls: "suggestion-note", text: item.option.path + (item.literal ? " · inserts value" : ` · writes ${r.name} = …`) });
+        aux.createSpan({ cls: "math-inline-var-value", text: formatVariable(item.option, this.plugin.fmtOpts()) || "" });
+        return;
+      }
+      content.createDiv({ cls: "suggestion-note", text: `= ${r.def.expr}${r.local ? "" : " · " + noteName(r.path)}` });
+      aux.createSpan({ cls: "math-inline-var-value", text: formatVariable(r, this.plugin.fmtOpts()) || "" });
+    }
+    selectSuggestion(item) {
+      this.insert(item, this.context);
+    }
+    insert(item, { editor, start, end, browsing }) {
+      if (item.type === "hint") return;
+      const line = editor.getLine(start.line);
+      let text = item.type === "create" ? item.name + " = " : item.row.name;
+      let prefix = "";
+      if (item.type === "choice") {
+        const value = item.option.val.date ? isoDate(item.option.val.date) : formatVariable(item.option, { maxDecimals: 6 });
+        // A new line would break a Markdown table. Use the selected value in that cell only.
+        if (item.literal) text = value;
+        else prefix = line.match(/^\s*/)[0] + item.row.name + " = " + value + "\n";
+      }
+      if (browsing && item.type !== "create") {
+        text = spacedName(text, line.charAt(start.ch - 1), editor.getLine(end.line).charAt(end.ch));
+      }
+      // Keep conflict resolution and insertion in one undo step.
+      const from = prefix ? { line: start.line, ch: 0 } : start;
+      const insert = prefix ? prefix + line.slice(0, start.ch) + text : text;
+      editor.replaceRange(insert, from, end);
+      editor.setCursor({ line: start.line + (prefix ? 1 : 0), ch: start.ch + text.length });
+    }
+  }
+
+  // Opening or cancelling the command must not type a trigger or disturb a selection.
+  class InsertVariableModal extends SuggestModal {
+    constructor(plugin, editor) {
+      super(plugin.app);
+      this.picker = plugin.picker;
+      this.ctx = {
+        editor, file: plugin.app.workspace.getActiveFile(),
+        start: editor.getCursor("from"), end: editor.getCursor("to"), browsing: true,
+      };
+      const { start, end } = this.ctx;
+      if (start.line === end.line && start.ch === end.ch) {
+        const typed = this.picker.onTrigger(end, editor);
+        if (typed) {
+          this.ctx.start = typed.start;
+          this.ctx.browsing = false;
+          this.inputEl.value = typed.query;
+        }
+      }
+      this.doc = editor.cm?.state.doc;
+      this.setPlaceholder("Insert a variable…");
+    }
+    getSuggestions(query) { return this.picker.getSuggestions({ ...this.ctx, query }); }
+    renderSuggestion(item, el) { this.picker.renderSuggestion(item, el); }
+    onChooseSuggestion(item) {
+      if (this.ctx.editor.cm?.state.doc === this.doc) this.picker.insert(item, this.ctx);
+    }
+  }
+
+  const VARIABLES_VIEW = "math-inline-variables";
+  const NO_VARIABLES = "No variables yet. Try rent = 1200.";
+
+  function browseRows(plugin) {
+    if (!plugin.settings.variables) return [];
+    const view = plugin.variableNote();
+    const here = view?.file?.path;
+    const rows = plugin.variableEntries(view).sort((a, b) =>
+      (b.path === here) - (a.path === here) || a.path.localeCompare(b.path, undefined, { numeric: true }) || a.line - b.line);
+    for (const row of rows) {
+      row.source = row.path === here ? "This note" : row.path.replace(/\.md$/i, "");
+      if (row.conflict) row.others = rows.filter((r) => r.key === row.key && !sameValue(r.val, row.val))
+        .map((r) => r.path.replace(/\.md$/i, "")).join(", ");
+    }
+    return rows;
+  }
+
+  function filterVariables(rows, query) {
+    const q = query.trim().toLowerCase();
+    return rows.filter((r) => !q || r.key.includes(q) || r.path.toLowerCase().includes(q));
+  }
+
+  function renderVariable(r, el, opts) {
+    el.addClass("mod-complex");
+    const content = el.createDiv("suggestion-content");
+    const value = formatVariable(r, opts) || "";
+    const compact = (s) => s.replace(/[\s,]/g, "").toLowerCase();
+    const details = [r.source];
+    if (compact(r.expr) !== compact(value)) details.push(r.expr);
+    if (r.others) details.push("Different in " + r.others);
+    content.createDiv({ cls: "suggestion-title " + (r.conflict ? "math-inline-conflict" : "math-inline-definition"), text: r.name });
+    content.createDiv({ cls: "suggestion-note", text: details.join(" · ") });
+    el.createDiv("suggestion-aux").createSpan({ cls: "math-inline-var-value", text: value });
+  }
+
+  class VariableModal extends SuggestModal {
+    constructor(plugin) {
+      super(plugin.app);
+      this.plugin = plugin;
+      this.setPlaceholder("Find a variable…");
+      this.setInstructions([
+        { command: "↑↓", purpose: "to navigate" },
+        { command: "↵", purpose: "to open" },
+        { command: "esc", purpose: "to dismiss" },
+      ]);
+      this.rows = browseRows(plugin);
+      if (!this.rows.length) this.emptyStateText = NO_VARIABLES;
+    }
+    getSuggestions(q) { return filterVariables(this.rows, q); }
+    renderSuggestion(r, el) { renderVariable(r, el, this.plugin.fmtOpts()); }
+    onChooseSuggestion(r) { return this.plugin.openVariable(r); }
+  }
+
+  class VariablesPane extends ItemView {
+    constructor(leaf, plugin) {
+      super(leaf);
+      this.plugin = plugin;
+    }
+    getViewType() { return VARIABLES_VIEW; }
+    getDisplayText() { return "Variables"; }
+    getIcon() { return "at-sign"; }
+
+    async onOpen() {
+      this.renderKey = null;
+      this.contentEl.empty();
+      this.contentEl.addClass("math-inline-variables-pane");
+      this.search = this.contentEl.createDiv("math-inline-pane-search").createEl("input", {
+        attr: { type: "search", placeholder: "Find a variable…", "aria-label": "Find a variable" },
+      });
+      this.list = this.contentEl.createDiv("math-inline-pane-list");
+      this.registerDomEvent(this.search, "input", () => this.render());
+      this.plugin.panes.add(this);
+      this.refresh();
+    }
+
+    async onClose() { this.plugin.panes.delete(this); }
+
+    refresh() {
+      this.rows = browseRows(this.plugin);
+      this.render();
+    }
+
+    render() {
+      const rows = filterVariables(this.rows, this.search.value);
+      const opts = this.plugin.fmtOpts();
+      const message = !this.plugin.settings.variables ? "Variables are off in Math Inline settings."
+        : this.rows.length ? "No matching variables." : NO_VARIABLES;
+      // Avoid rebuilding the list for edits that don't change any displayed value.
+      const key = JSON.stringify([message, rows.map((r) => [r.path, r.line, r.name, r.expr, r.source, r.others, formatVariable(r, opts)])]);
+      if (key === this.renderKey) return;
+      this.renderKey = key;
+      this.list.empty();
+      if (!rows.length) this.list.createDiv({ cls: "math-inline-pane-empty", text: message });
+      for (const r of rows) {
+        const el = this.list.createEl("button", { cls: "suggestion-item math-inline-pane-row", attr: { type: "button" } });
+        renderVariable(r, el, opts);
+        el.addEventListener("click", () => this.plugin.openVariable(r));
+      }
+    }
+  }
+
   class MathInlineSettingTab extends PluginSettingTab {
     constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
     display() {
@@ -1020,6 +1866,10 @@ if (!obs) {
 
       new Setting(containerEl).setName("Behavior").setHeading();
       new Setting(containerEl)
+        .setName("Show results inline")
+        .setDesc("Show a suggestion after a calculation. Turn off to keep variables and table summaries without ghost text.")
+        .addToggle((t) => t.setValue(s.showResultsInline).onChange(async (v) => { s.showResultsInline = v; await save(); }));
+      new Setting(containerEl)
         .setName("Accept key")
         .setDesc("Key that turns the ghost into text. For any other key, bind “Math Inline: Insert result” in Settings → Hotkeys.")
         .addDropdown((d) => d
@@ -1028,8 +1878,8 @@ if (!obs) {
           .onChange(async (v) => { s.acceptKey = v; await save(); }));
       new Setting(containerEl)
         .setName("Treat `is` as equals")
-        .setDesc("Show the answer after a trailing “is”, as in “2+2 is”.")
-        .addToggle((t) => t.setValue(s.isTrigger).onChange(async (v) => { s.isTrigger = v; await save(); }));
+        .setDesc("Show the answer after a trailing “is”, as in “2+2 is”. Also lets “rent is 1200” name a variable.")
+        .addToggle((t) => t.setValue(s.isTrigger).onChange(async (v) => { s.isTrigger = v; await save(); this.plugin.docDefs = new WeakMap(); this.plugin.refreshVariables(); }));
       new Setting(containerEl)
         .setName("Max decimal places")
         .setDesc("Currency always uses 2.")
@@ -1040,6 +1890,33 @@ if (!obs) {
         .setDesc("Moment.js format for date results.")
         .addMomentFormat((m) => m.setDefaultFormat("YYYY-MM-DD").setValue(s.dateFormat)
           .onChange(async (v) => { s.dateFormat = v || "YYYY-MM-DD"; await save(); }));
+
+      new Setting(containerEl).setName("Variables").setHeading();
+      containerEl.createEl("p", {
+        cls: "setting-item-description",
+        text: "Name a value at the start of a line, like rent = 1200 + 300. Then use rent in any note, as in rent * 12=. Type the variable key to pick from a list.",
+      });
+      new Setting(containerEl)
+        .setName("Use variables")
+        .addToggle((t) => t.setValue(s.variables).onChange(async (v) => { s.variables = v; await save(); this.plugin.refreshVariables(); }));
+      new Setting(containerEl)
+        .setName("Use variables from other notes")
+        .setDesc("Off keeps each note's variables to itself.")
+        .addToggle((t) => t.setValue(s.sharedVariables).onChange(async (v) => { s.sharedVariables = v; await save(); this.plugin.refreshVariables(); }));
+      new Setting(containerEl)
+        .setName("Highlight variables")
+        .setDesc("Show values at the cursor and flag conflicting or reserved names.")
+        .addToggle((t) => t.setValue(s.highlightVariables).onChange(async (v) => { s.highlightVariables = v; await save(); }));
+      new Setting(containerEl)
+        .setName("Variable color")
+        .addColorPicker((c) => c.setValue(s.variableColor).onChange(async (v) => { s.variableColor = v; await save(); }));
+      new Setting(containerEl)
+        .setName("Variable key")
+        .setDesc("Type this to open the list of variables. Bind “Math Inline: Insert variable” in Settings → Hotkeys for a shortcut.")
+        .addDropdown((d) => d
+          .addOptions({ "@": "@", ";": ";" })
+          .setValue(s.variableTrigger)
+          .onChange(async (v) => { s.variableTrigger = v; await save(); }));
 
       new Setting(containerEl).setName("Tables").setHeading();
       new Setting(containerEl)
@@ -1056,6 +1933,12 @@ if (!obs) {
       this.statusEl = this.addStatusBarItem();
       this.statusEl.hide();
       this.live = new Set(); // live editor plugin instances, so a note switch can flush them
+      this.index = new VariableIndex(); // definitions from every note (see Variables in the engine)
+      this.docDefs = new WeakMap(); // editor text -> its definitions, so typing does not rescan twice
+      this.generation = 0;
+      this.queuedFiles = new Map();
+      this.panes = new Set();
+      this.registerView(VARIABLES_VIEW, (leaf) => new VariablesPane(leaf, this));
       const plugin = this;
 
       this.ghost = ViewPlugin.fromClass(class {
@@ -1067,7 +1950,9 @@ if (!obs) {
             : Decoration.none;
         }
         update(u) {
-          if (u.docChanged || u.selectionSet || u.focusChanged) this.compute(u.state);
+          if (u.docChanged || u.selectionSet || u.focusChanged || u.transactions.some((tr) => tr.effects.some((e) => e.is(refreshMath)))) {
+            this.compute(u.state);
+          }
           if (u.docChanged) {
             this.pending = this.pending.map((p) => u.changes.mapPos(p));
             const fromUser = !u.transactions.some((t) => t.annotation(selfEdit));
@@ -1106,11 +1991,43 @@ if (!obs) {
       }, { decorations: (v) => v.decorations });
 
       this.keyExt = [];
-      this.registerEditorExtension([this.ghost, this.keyExt]);
+      const highlights = ViewPlugin.define((view) => new VariableView(view, plugin), { decorations: (v) => v.decorations });
+      this.registerEditorExtension([this.ghost, inspection, highlights, this.keyExt]);
+
+      // Variables: an index of every note's definitions, kept up to date as notes change.
+      this.picker = new VariableSuggest(this);
+      this.registerEditorSuggest(this.picker);
+      this.app.workspace.onLayoutReady(() => {
+        this.refreshVariables();
+        const forget = (path) => {
+          clearTimeout(this.queuedFiles.get(path));
+          this.queuedFiles.delete(path);
+          this.index.delete(path);
+          this.refreshEditors();
+        };
+        const later = (file) => {
+          if (!(file instanceof TFile) || file.extension !== "md" || !this.sharing()) return;
+          const path = file.path;
+          clearTimeout(this.queuedFiles.get(path));
+          this.queuedFiles.set(path, setTimeout(async () => {
+            this.queuedFiles.delete(path);
+            const version = this.index.version;
+            await this.indexFile(file, this.generation);
+            if (this.index.version !== version) this.refreshEditors();
+          }, 500));
+        };
+        this.registerEvent(this.app.vault.on("modify", later));
+        this.registerEvent(this.app.vault.on("create", later));
+        this.registerEvent(this.app.vault.on("delete", (f) => forget(f.path)));
+        this.registerEvent(this.app.vault.on("rename", (f, oldPath) => { forget(oldPath); later(f); }));
+      });
       // Switching notes: flush any table edits still waiting in an editor.
       this.registerEvent(this.app.workspace.on("active-leaf-change", () => {
         for (const g of this.live) if (g.pending.length) g.forceSoon();
+        this.refreshPanes();
       }));
+      this.registerEvent(this.app.workspace.on("editor-change", () => this.refreshPanes()));
+      this.registerEvent(this.app.workspace.on("file-open", () => this.refreshPanes()));
       this.rebuildKeymap();
 
       this.addCommand({
@@ -1137,6 +2054,45 @@ if (!obs) {
         },
       });
 
+      this.addCommand({
+        id: "insert-variable",
+        name: "Insert variable…",
+        icon: "at-sign",
+        editorCheckCallback: (checking, editor) => {
+          const cm = editor.cm;
+          if (!this.settings.variables || (cm && (cm.state.readOnly || inCode(cm.state, cm.state.selection.main.head)))) return false;
+          if (!checking) new InsertVariableModal(this, editor).open();
+          return true;
+        },
+      });
+
+      this.addCommand({
+        id: "open-variables-pane",
+        name: "Open Variables pane",
+        icon: "at-sign",
+        callback: async () => {
+          const ws = this.app.workspace;
+          let leaf = ws.getLeavesOfType(VARIABLES_VIEW)[0];
+          if (!leaf) {
+            leaf = ws.getRightLeaf(false);
+            if (!leaf) return;
+            await leaf.setViewState({ type: VARIABLES_VIEW });
+          }
+          await ws.revealLeaf(leaf);
+        },
+      });
+
+      this.addCommand({
+        id: "browse-variables",
+        name: "Browse variables…",
+        icon: "list",
+        checkCallback: (checking) => {
+          if (!this.settings.variables) return false;
+          if (!checking) new VariableModal(this).open();
+          return true;
+        },
+      });
+
       this.registerEvent(this.app.workspace.on("editor-menu", (menu, editor) => {
         if (!this.tableAt(editor)) return;
         menu.addItem((item) => item.setTitle("Summarize table…").setIcon("sigma").setSection("selection")
@@ -1147,6 +2103,12 @@ if (!obs) {
     }
 
     onunload() {
+      this.generation++;
+      clearTimeout(this.statusTimer);
+      clearTimeout(this.refreshTimer);
+      clearTimeout(this.paneTimer);
+      for (const timer of this.queuedFiles.values()) clearTimeout(timer);
+      document.body.style.removeProperty("--math-inline-variable-color");
       document.body.style.removeProperty("--math-inline-ghost-color");
       document.body.style.removeProperty("--math-inline-ghost-font-style");
     }
@@ -1162,7 +2124,144 @@ if (!obs) {
       if (ms) this.statusTimer = setTimeout(() => this.setStatus(""), ms);
     }
 
-    fmtOpts() { return { maxDecimals: this.settings.maxDecimals }; }
+    fmtOpts() {
+      const s = this.settings;
+      return { maxDecimals: s.maxDecimals, formatDate: (d) => moment(d).format(s.dateFormat || "YYYY-MM-DD") };
+    }
+
+    // ---- Variables ----
+    sharing() { return this.settings.variables && this.settings.sharedVariables; }
+
+    refreshPanes() {
+      if (!this.panes.size || this.paneTimer != null) return;
+      this.paneTimer = setTimeout(() => {
+        this.paneTimer = null;
+        for (const pane of this.panes) pane.refresh();
+      }, 120);
+    }
+
+    refreshEditors() {
+      this.refreshPanes();
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = setTimeout(() => {
+        for (const { view } of this.live) {
+          if (view.dom.isConnected) view.dispatch({ effects: refreshMath.of(null) });
+        }
+      }, 0);
+    }
+
+    async buildIndex(generation) {
+      const files = this.app.vault.getMarkdownFiles();
+      for (let i = 0; i < files.length && generation === this.generation; i++) {
+        await this.indexFile(files[i], generation);
+        if (i % 40 === 39) await new Promise((r) => setTimeout(r, 0)); // stay responsive on big vaults
+      }
+      if (generation === this.generation) this.refreshEditors();
+    }
+
+    async indexFile(file, generation) {
+      if (!this.sharing() || generation !== this.generation) return;
+      const path = file.path;
+      let defs;
+      try { defs = this.scan(await this.app.vault.cachedRead(file)); }
+      catch (e) { defs = []; }
+      if (generation !== this.generation || this.app.vault.getAbstractFileByPath(path) !== file) return;
+      if (!sameDefs(this.index.files.get(path) || [], defs)) this.index.set(path, defs);
+    }
+
+    refreshVariables() {
+      this.generation++;
+      this.index.clear();
+      this.rowCache = null;
+      this.refreshEditors();
+      if (this.sharing()) this.buildIndex(this.generation);
+    }
+
+    // "name is value" defines when "Treat `is` as equals" is on.
+    scan(text) { return scanDefinitions(text, { isDefs: this.settings.isTrigger }); }
+
+    // Definitions in an open editor, read from its live text so they work before the note is saved.
+    analysisOf(doc) {
+      let data = this.docDefs.get(doc);
+      if (!data || data.isDefs !== this.settings.isTrigger) {
+        const warnings = new Map(), visibleLines = new Set(), isDefs = this.settings.isTrigger;
+        const defs = scanDefinitions(doc.toString(), { isDefs, warnings, visibleLines });
+        data = { defs, warnings, visibleLines, isDefs, byLine: new Map(defs.map((d) => [d.line, d])) };
+        this.docDefs.set(doc, data);
+      }
+      return data;
+    }
+
+    definitionsOf(doc) { return this.analysisOf(doc).defs; }
+
+    // The note an editor belongs to. A table cell in Live Preview is edited in a small editor that holds only
+    // the cell, so the whole note is read from the note's main editor instead (nested is true then).
+    // doc is the editor's own document, file its note (may be null).
+    noteContext(file, doc) {
+      const ws = this.app.workspace;
+      let view = null;
+      if (file) {
+        const open = ws.getLeavesOfType("markdown").map((l) => l.view).filter((v) => v?.file?.path === file.path);
+        view = open.find((v) => v.editor?.cm?.state.doc === doc) || open[0];
+      } else view = ws.getActiveViewOfType(obs.MarkdownView);
+      const host = view && view.editor && view.editor.cm ? view.editor.cm.state.doc : null;
+      if (!host || !doc || host === doc || host.eq(doc)) return { doc, path: file?.path ?? view?.file?.path ?? null, nested: false };
+      return { doc: host, path: view.file.path, nested: true };
+    }
+
+    // Variable lookup for the ghost answer at a line of an editor state.
+    varsAt(state, lineIdx) {
+      const s = this.settings;
+      const info = editorInfoField ? state.field(editorInfoField, false) : null;
+      const nc = this.noteContext(info && info.file ? info.file : null, state.doc);
+      const cv = createVars({
+        index: this.index,
+        localPath: nc.path,
+        localDefs: this.definitionsOf(nc.doc),
+        useOthers: s.sharedVariables,
+        fromLine: nc.nested ? Infinity : lineIdx, // a cell's position in the note is not known, so the last definition applies
+      });
+      return cv.empty ? null : cv;
+    }
+
+    // Rows for the inline list, remembered while only the typed name changes.
+    variableRows(editor, file, lineIdx) {
+      const s = this.settings;
+      const cm = editor.cm;
+      const nc = cm ? this.noteContext(file, cm.state.doc) : { doc: null, path: file ? file.path : null, nested: false };
+      const path = nc.path, line = nc.nested ? Infinity : lineIdx;
+      const defs = nc.doc ? this.definitionsOf(nc.doc) : this.scan(editor.getValue());
+      const c = this.rowCache;
+      if (c && c.version === this.index.version && c.path === path && c.line === line && c.shared === s.sharedVariables && sameDefs(c.defs, defs)) return { rows: c.rows, nested: nc.nested };
+      const rows = createVars({ index: this.index, localPath: path, localDefs: defs, useOthers: s.sharedVariables, fromLine: line }).list();
+      this.rowCache = { version: this.index.version, path, line, shared: s.sharedVariables, defs, rows };
+      return { rows, nested: nc.nested };
+    }
+
+    variableNote() {
+      const ws = this.app.workspace;
+      const latest = ws.getMostRecentLeaf()?.view;
+      return ws.getActiveViewOfType(obs.MarkdownView) || (latest instanceof obs.MarkdownView ? latest : null);
+    }
+
+    async openVariable(row) {
+      const file = this.app.vault.getAbstractFileByPath(row.path);
+      if (!(file instanceof TFile)) return;
+      const ws = this.app.workspace;
+      const leaf = this.variableNote()?.leaf || ws.getLeaf("tab");
+      await leaf.openFile(file, { active: true, eState: { line: row.line } });
+      await ws.revealLeaf(leaf);
+    }
+
+    // Browser and sidebar share the same rows and use the open note's unsaved text.
+    variableEntries(view = this.variableNote()) {
+      const s = this.settings;
+      const file = view && view.file;
+      const defs = !file ? [] : view.editor.cm ? this.definitionsOf(view.editor.cm.state.doc) : this.scan(view.editor.getValue());
+      return createVars({
+        index: this.index, localPath: file ? file.path : null, localDefs: defs, useOthers: s.sharedVariables, fromLine: Infinity,
+      }).entries();
+    }
 
     tableAt(editor) {
       return findTable((n) => editor.getLine(n), editor.lineCount(), editor.getCursor().line);
@@ -1171,6 +2270,7 @@ if (!obs) {
     applyStyle() {
       const s = this.settings;
       const b = document.body.style;
+      b.setProperty("--math-inline-variable-color", s.variableColor);
       const color = { muted: "var(--text-muted)", accent: "var(--text-accent)", custom: s.ghostCustomColor }[s.ghostColor];
       if (color) b.setProperty("--math-inline-ghost-color", color);
       else b.removeProperty("--math-inline-ghost-color"); // faint = theme default, overridable
@@ -1195,6 +2295,7 @@ if (!obs) {
       await this.saveData(this.settings);
       this.applyStyle();
       this.rebuildKeymap();
+      this.refreshEditors();
     }
   }
 

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.4
+
+New features
+
+* Variables. Name a value at the start of a line, like `rent = 1200 + 300`, then use it in any note: `rent * 12=` shows `18000`. Names can have spaces (`monthly rent`), are not case sensitive, and work with currency, units, percentages, and dates.
+* Variables can use other variables (`yearly = rent * 12`). A name defined in the note you are editing wins over the same name in other notes.
+* Type `@` to open a list of variables next to the cursor and pick one. Typing a new name at the start of a line offers to start a definition. The key can be changed to `;`.
+* Commands: `Insert variable…` opens a searchable picker without changing the note until you choose. `Browse variables…` lists the current note first, shows formulas and conflicting sources, and jumps to a definition.
+* `Open Variables pane` docks the same searchable list in the right sidebar and updates it as you type or switch notes.
+* `rent is 1200` defines a variable too, following the "Treat `is` as equals" setting.
+* Tables declare variables: the first column holds names and the next value column holds values, so a row `| rent | 900 |` is the same as `rent = 900`.
+* Conflicts. When notes disagree on a name, the notes closest in the folder tree win. If the closest still disagree, the status bar says which notes differ, and the `@` list shows one row per note. Picking a row writes `name = value` above the current line, so the note has its own answer. In a table cell, picking a conflicting value inserts just the value so the table stays intact.
+* `rent =` after other text, or `rent equals`, shows the value of a lone variable.
+* Variables are highlighted in the editor. Place the cursor on a name to see its value, conflicting sources or a naming warning. Drag a name on desktop to copy it.
+* Settings: choose a variable color, hide highlights, change the variable key, limit lookup to this note, or disable variables. Disabling sharing stops vault-wide indexing.
+* Inline results can be hidden independently. Click or tap a faded answer to insert it, or use your configured key.
+
+Fixes
+
+* Calculations with a conflicting name no longer return an answer for just the tail of the expression.
+* Changes in other notes refresh open previews. A formula referring back to the open note uses live values instead of an older saved copy.
+
 ## 0.2.3
 
 Fixes

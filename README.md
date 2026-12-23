@@ -8,6 +8,8 @@ five plus five =   →  ten  (ten shown faded; Tab inserts it)
 5 plus 5 =         →  10
 ```
 
+**0.2.4** adds variables across notes, live value previews, and a searchable variable browser. See the [changelog](CHANGELOG.md#024).
+
 Inspired by the Solve plugin by liamriddell. This is an independent implementation with its own behavior.
 
 ## Features
@@ -17,6 +19,7 @@ Inspired by the Solve plugin by liamriddell. This is an independent implementati
 * Natural language math: `plus`/`add`, `minus`/`subtract`, `times`/`multiply`, `divided by`/`divide`/`over`, `squared`, `cubed`, `sqrt`, `cube root of`, and spelled-out numbers such as `twenty-five`, `two hundred and five`, `negative five`, and `three point five`.
 * Word answers: when every number in the expression is typed as a word, the result is spelled out (`five plus five` → `ten`, `five divided by two` → `two point five`). Mixed input, decimals longer than 3 digits, and currencies show digits.
 * Currencies (`$`, `€`, `£`, `¥`), percentages, unit conversions, compound durations, and date math.
+* Variables: write `rent = 1200 + 300` once, then use `rent * 12=` in any note. Type `@` for a list of variables. See [Variables](docs/syntax.md#variables).
 * Table summaries (Sum, Average, Min, Max, Count, Product, Median, Range, Std dev) through the `Summarize table…` command, summaries update live with table edits. Several summaries can sit under one table.
 * Uses a hand-written parser, not `eval`. Pasted text cannot run code.
 * No build step. `main.js` is plain CommonJS.
@@ -27,16 +30,17 @@ See [docs/syntax.md](docs/syntax.md) for the full list of supported and unsuppor
 
 ### Manual
 
-1. Download `main.js` and `manifest.json` from the latest release, or copy them from this repo.
+1. Download `main.js`, `manifest.json`, and `styles.css` from the [latest release](https://github.com/extrodash/math-inline/releases/latest), or copy them from this repo.
 2. Create the folder `<your vault>/.obsidian/plugins/math-inline/`.
-3. Put both files in that folder.
+3. Put all three files in that folder. Keep your existing `data.json` if upgrading.
 4. In Obsidian, open **Settings → Community plugins**, turn off Restricted mode if needed, then enable **Math Inline**.
 
 ### From source
 
 ```bash
-git clone https://github.com/<your-user>/math-inline.git
-cp math-inline/main.js math-inline/manifest.json "<your vault>/.obsidian/plugins/math-inline/"
+git clone https://github.com/extrodash/math-inline.git
+mkdir -p "<your vault>/.obsidian/plugins/math-inline"
+cp math-inline/main.js math-inline/manifest.json math-inline/styles.css "<your vault>/.obsidian/plugins/math-inline/"
 ```
 
 Then enable the plugin as above.
@@ -45,13 +49,22 @@ Then enable the plugin as above.
 
 1. Type an expression followed by `=` or `equals`, for example `2+2=` or `five plus five equals`.
 2. A faded result appears after the trigger.
-3. Press **Tab** to insert it, or keep typing to dismiss it.
+3. Press **Tab**, click or tap the result to insert it, or keep typing to dismiss it. Turn off **Show results inline** to hide answers without disabling variables or table summaries.
+
+### Variables
+
+1. Start a line with a name, `=` (or `is`), and a value or equation: `rent = 1200 + 300`. A table works too: names in the first column, values in the next.
+2. In any note, use the name: `rent * 12=` shows `18000`.
+3. Place the cursor on a highlighted name to inspect its value. On desktop, drag a name to copy it. Adjust **Highlight variables** and **Variable color** in settings.
+4. Type `@` or run **Math Inline: Insert variable…** to pick a name. If the closest notes disagree, choose the value you want.
+5. Run **Math Inline: Browse variables…** to see this note’s variables first and jump to their definitions.
+6. Run **Math Inline: Open Variables pane** for the same searchable list in the right sidebar. Values update as you type, and clicking a row opens its definition in the editor.
 
 ## Limitations
 
-* Only the line under the cursor is checked. The plugin does not scan the whole vault.
+* With **Use variables from other notes** on (the default), the plugin reads Markdown files in your vault locally to find definitions. Turn it off to limit lookup and browsing to the current note.
 * Ghost text is skipped inside fenced code blocks, inline code, YAML frontmatter, and LaTeX math.
-* The engine and table logic are covered by 146 Node unit tests. Live behavior in Obsidian Desktop and mobile is still being verified.
+* The automated tests cover math, variables, preview ranges, and table summaries. Check the editor interactions on your device before relying on them.
 
 ## Development
 

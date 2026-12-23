@@ -1,9 +1,9 @@
 {
   "id": "math-inline",
   "name": "Math Inline",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "minAppVersion": "1.5.0",
-  "description": "Type math the way you think, end with '=', and accept the ghost answer. Summarize Markdown tables.",
+  "description": "Calculate inline, reuse variables across notes, convert units, and summarize Markdown tables.",
   "author": "Jeremiah",
   "isDesktopOnly": false
 }
