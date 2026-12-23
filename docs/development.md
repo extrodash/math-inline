@@ -34,7 +34,7 @@ Run from the plugin root with Node 18 or later. No install or build is required.
 npm test
 ```
 
-The five suites in `test/` cover expressions, words, tables, variable resolution, and previews. They do not launch Obsidian.
+The tests cover expressions, words, tables, variables, previews, and release notes. They do not launch Obsidian.
 
 ## Testing on your vault
 
@@ -47,7 +47,7 @@ The five suites in `test/` cover expressions, words, tables, variable resolution
 ## Releasing
 
 1. Match the version in `manifest.json`, `package.json`, the `main.js` header, and the README. Add the minimum supported Obsidian version to `versions.json`.
-2. Update the changelog, run `npm test`, and check desktop and mobile.
+2. Update the changelog, run `npm run sync-release-notes` to bundle it in `main.js`, then run `npm test`. Check desktop and mobile.
 3. Tag the release commit with the exact manifest version (for example, `0.2.4`, without a leading `v`).
 4. Attach `main.js`, `manifest.json`, and `styles.css` individually to the GitHub release. Do not include vault settings or `data.json`.
 

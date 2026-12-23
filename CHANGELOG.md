@@ -4,6 +4,7 @@
 
 New features
 
+* **What’s New** opens once after an update, shows changes from skipped versions, and can be opened again from the command palette. Automatic popups can be turned off in Behavior settings.
 * Variables. Name a value at the start of a line, like `rent = 1200 + 300`, then use it in any note: `rent * 12=` shows `18000`. Names can have spaces (`monthly rent`), are not case sensitive, and work with currency, units, percentages, and dates.
 * Variables can use other variables (`yearly = rent * 12`). A name defined in the note you are editing wins over the same name in other notes.
 * Type `@` to open a list of variables next to the cursor and pick one. Typing a new name at the start of a line offers to start a definition. The key can be changed to `;`.

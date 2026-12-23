@@ -47,6 +47,8 @@ Then enable the plugin as above.
 
 ## Usage
 
+After an update, Math Inline shows **What’s New** once. Use **Math Inline: What’s New** to reopen the release notes, or turn off **Show what’s new after updates** in Behavior settings.
+
 1. Type an expression followed by `=` or `equals`, for example `2+2=` or `five plus five equals`.
 2. A faded result appears after the trigger.
 3. Press **Tab**, click or tap the result to insert it, or keep typing to dismiss it. Turn off **Show results inline** to hide answers without disabling variables or table summaries.

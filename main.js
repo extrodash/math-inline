@@ -1295,6 +1295,37 @@ function previewSummary(getLine, table, op, o) {
 
 const tables = { findTable, tableHasSummary, buildSummaryRow, previewSummary, splitRow };
 
+// Generated from CHANGELOG.md by npm run sync-release-notes.
+const RELEASE_NOTES = [
+  ["0.2.4","New features\n\n* **What’s New** opens once after an update, shows changes from skipped versions, and can be opened again from the command palette. Automatic popups can be turned off in Behavior settings.\n* Variables. Name a value at the start of a line, like `rent = 1200 + 300`, then use it in any note: `rent * 12=` shows `18000`. Names can have spaces (`monthly rent`), are not case sensitive, and work with currency, units, percentages, and dates.\n* Variables can use other variables (`yearly = rent * 12`). A name defined in the note you are editing wins over the same name in other notes.\n* Type `@` to open a list of variables next to the cursor and pick one. Typing a new name at the start of a line offers to start a definition. The key can be changed to `;`.\n* Commands: `Insert variable…` opens a searchable picker without changing the note until you choose. `Browse variables…` lists the current note first, shows formulas and conflicting sources, and jumps to a definition.\n* `Open Variables pane` docks the same searchable list in the right sidebar and updates it as you type or switch notes.\n* `rent is 1200` defines a variable too, following the \"Treat `is` as equals\" setting.\n* Tables declare variables: the first column holds names and the next value column holds values, so a row `| rent | 900 |` is the same as `rent = 900`.\n* Conflicts. When notes disagree on a name, the notes closest in the folder tree win. If the closest still disagree, the status bar says which notes differ, and the `@` list shows one row per note. Picking a row writes `name = value` above the current line, so the note has its own answer. In a table cell, picking a conflicting value inserts just the value so the table stays intact.\n* `rent =` after other text, or `rent equals`, shows the value of a lone variable.\n* Variables are highlighted in the editor. Place the cursor on a name to see its value, conflicting sources or a naming warning. Drag a name on desktop to copy it.\n* Settings: choose a variable color, hide highlights, change the variable key, limit lookup to this note, or disable variables. Disabling sharing stops vault-wide indexing.\n* Inline results can be hidden independently. Click or tap a faded answer to insert it, or use your configured key.\n\nFixes\n\n* Calculations with a conflicting name no longer return an answer for just the tail of the expression.\n* Changes in other notes refresh open previews. A formula referring back to the open note uses live values instead of an older saved copy."],
+  ["0.2.3","Fixes\n\n* The status bar no longer flickers while typing. Only edits inside a table with a summary row are tracked, and \"Summary pending…\" shows only while the cursor is still in that table.\n* Words the parser does not know no longer shorten the expression. `two hundred and five plus one=` used to show `six`. An expression cut in the middle now shows nothing.\n* The old name \"Inline Math\" is gone from the README, the Hotkeys hint, and the code.\n\nImprovements\n\n* Triggers: `equal` and `is` work like `equals` and `=`. `is` can be turned off with \"Treat `is` as equals\" under Behavior.\n* Operator synonyms: `add`, `subtract`, `multiply`, `multiply by`, `divide`, `divide by`. These are infix only (`ten subtract three=`). Prefix forms such as `add 2 and 3` are not supported.\n* Negative number words: `negative five plus ten=` and `minus five plus ten=` show `five`.\n* Decimals in words: `three point five times two=` shows `seven`.\n* British `and` in numbers: `two hundred and five` is 205, `one thousand and five` is 1005.\n* Non-whole results of word input are spelled out when they have up to 3 decimals: `five divided by two=` shows `two point five`. Longer decimals stay in digits.\n\nNew features\n\n* Table summaries Median, Range, and Std dev (sample, n−1). Range and Std dev skip temperature columns.\n* `cube root of 27=` shows `3`, and `cbrt(27)` works like `sqrt`."],
+  ["0.2.2","- Plugin name in README changed to Math Inline"],
+  ["0.2.1","* Plugin ID and name changed to `math-inline` / Math Inline to avoid a clash with an existing community plugin. No behavior changes."],
+  ["0.2.0","* Number words in expressions: `five plus five=` shows `ten`. Mixed input (`5 plus 5=`) shows digits.\n* Spelled-out results only when every number is typed as a word and the result is a whole number.\n* `equals` works as a trigger, in addition to `=`.\n* Natural language operators and words: `plus`, `minus`, `times`, `divided by`, `squared`, `cubed`, `sqrt`, scale words (`hundred`, `thousand`, `million`, `billion`).\n* Table summaries: several summary rows (Sum, Average, Min, Max, Count, Product) can sit under one table. Choosing an active summary removes its row. \"Remove all summaries\" replaces \"Remove summary\".\n* Summary rows recalculate when the cursor leaves the table or the editor loses focus. They are not added to undo history.\n* Expressions that mix two currencies (for example `$5 + €2=`) show nothing."],
+  ["0.1.0","* First release.\n* Ghost-text answers after `=` for `+ - * / ^ ( )`, decimals, unary minus and postfix `%`.\n* Tab accepts the ghost answer.\n* Safe hand-written parser (no `eval`)."],
+];
+
+// Math Inline ships stable x.y.z versions. Compare numerically, not alphabetically.
+function compareVersions(a, b) {
+  const lhs = a.split(".").map(Number), rhs = b.split(".").map(Number);
+  return lhs[0] - rhs[0] || lhs[1] - rhs[1] || lhs[2] - rhs[2];
+}
+
+function releaseNotes(current, after = null) {
+  return RELEASE_NOTES.filter(([version]) =>
+    compareVersions(version, current) <= 0 && (!after || compareVersions(version, after) > 0));
+}
+
+function releaseUpdate(current, savedData) {
+  const previous = savedData?.lastReleaseVersion;
+  const known = typeof previous === "string" && /^\d+\.\d+\.\d+$/.test(previous);
+  if (known && compareVersions(current, previous) <= 0) return null;
+  // A fresh install establishes a baseline. Older installs with settings but no baseline see just this release.
+  const notes = !savedData || savedData.showReleaseNotes === false ? []
+    : known ? releaseNotes(current, previous) : releaseNotes(current).filter(([version]) => version === current);
+  return { version: current, notes };
+}
+
 // =====================================================================
 // Obsidian plugin
 // =====================================================================
@@ -1302,14 +1333,15 @@ let obs = null;
 try { obs = require("obsidian"); } catch (e) { obs = null; }
 
 if (!obs) {
-  module.exports = { engine, tables }; // Node tests
+  module.exports = { engine, tables, releaseNotes, releaseUpdate }; // Node tests
 } else {
-  const { Plugin, ItemView, PluginSettingTab, Setting, SuggestModal, EditorSuggest, TFile, Platform, setIcon, moment, editorInfoField } = obs;
+  const { Plugin, ItemView, Modal, Component, MarkdownRenderer, PluginSettingTab, Setting, SuggestModal, EditorSuggest, TFile, Platform, setIcon, moment, editorInfoField } = obs;
   const { ViewPlugin, Decoration, WidgetType, keymap, showTooltip } = require("@codemirror/view");
   const { Prec, Annotation, Transaction, StateField, StateEffect } = require("@codemirror/state");
   const { syntaxTree } = require("@codemirror/language");
 
   const DEFAULTS = {
+    showReleaseNotes: true,
     showResultsInline: true,
     highlightVariables: true,
     variableColor: "#3984e6",
@@ -1837,6 +1869,29 @@ if (!obs) {
     }
   }
 
+  class ReleaseNotesModal extends Modal {
+    constructor(app, version, notes) {
+      super(app);
+      this.setTitle("What’s New in Math Inline " + version);
+      this.notes = notes;
+    }
+    async onOpen() {
+      this.component = new Component();
+      this.component.load();
+      const body = this.contentEl.createDiv();
+      const md = this.notes.map(([version, changes]) => "## " + version + "\n\n" + changes).join("\n\n");
+      this.contentEl.createEl("a", {
+        text: "Full changelog on GitHub",
+        attr: { href: "https://github.com/extrodash/math-inline/blob/main/CHANGELOG.md" },
+      });
+      await MarkdownRenderer.render(this.app, md || "No bundled release notes for this version.", body, "", this.component);
+    }
+    onClose() {
+      this.component?.unload();
+      this.contentEl.empty();
+    }
+  }
+
   class MathInlineSettingTab extends PluginSettingTab {
     constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
     display() {
@@ -1865,6 +1920,10 @@ if (!obs) {
       p.createSpan({ cls: "math-inline-ghost", text: " $884.33" });
 
       new Setting(containerEl).setName("Behavior").setHeading();
+      new Setting(containerEl)
+        .setName("Show what’s new after updates")
+        .setDesc("Open a one-time summary after Math Inline updates. Release notes are always available from the command palette.")
+        .addToggle((t) => t.setValue(s.showReleaseNotes).onChange(async (v) => { s.showReleaseNotes = v; await save(); }));
       new Setting(containerEl)
         .setName("Show results inline")
         .setDesc("Show a suggestion after a calculation. Turn off to keep variables and table summaries without ghost text.")
@@ -1928,7 +1987,8 @@ if (!obs) {
 
   class MathInlinePlugin extends Plugin {
     async onload() {
-      this.settings = Object.assign({}, DEFAULTS, await this.loadData());
+      const savedData = await this.loadData();
+      this.settings = Object.assign({}, DEFAULTS, savedData);
       this.applyStyle();
       this.statusEl = this.addStatusBarItem();
       this.statusEl.hide();
@@ -1998,6 +2058,8 @@ if (!obs) {
       this.picker = new VariableSuggest(this);
       this.registerEditorSuggest(this.picker);
       this.app.workspace.onLayoutReady(() => {
+        if (this.unloaded) return;
+        this.showUpdateNotes(savedData);
         this.refreshVariables();
         const forget = (path) => {
           clearTimeout(this.queuedFiles.get(path));
@@ -2099,10 +2161,31 @@ if (!obs) {
           .onClick(() => new SummaryModal(this, editor).open()));
       }));
 
+      this.addCommand({
+        id: "whats-new",
+        name: "What’s New",
+        callback: () => this.openReleaseNotes(releaseNotes(this.manifest.version)),
+      });
       this.addSettingTab(new MathInlineSettingTab(this.app, this));
     }
 
+    showUpdateNotes(savedData) {
+      const update = releaseUpdate(this.manifest.version, savedData);
+      if (!update) return;
+      this.settings.lastReleaseVersion = update.version;
+      if (update.notes.length && this.settings.showReleaseNotes) this.openReleaseNotes(update.notes);
+      this.saveData(this.settings).catch((err) => console.warn("Math Inline could not save the release version.", err));
+    }
+
+    openReleaseNotes(notes) {
+      this.releaseModal?.close();
+      this.releaseModal = new ReleaseNotesModal(this.app, this.manifest.version, notes);
+      this.releaseModal.open();
+    }
+
     onunload() {
+      this.unloaded = true;
+      this.releaseModal?.close();
       this.generation++;
       clearTimeout(this.statusTimer);
       clearTimeout(this.refreshTimer);

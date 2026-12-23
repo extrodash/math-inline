@@ -3,6 +3,7 @@
   "version": "0.2.4",
   "description": "Inline calculations, cross-note variables, unit conversions, and Markdown table summaries for Obsidian.",
   "scripts": {
+    "sync-release-notes": "node scripts/sync-release-notes.js",
     "test": "node --test"
   },
   "main": "main.js",
