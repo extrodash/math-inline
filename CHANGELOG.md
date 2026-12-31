@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.5
+
+Variables stay out of your prose
+
+* A name from another note is colored only when the line does math with it. Your own note’s names are always colored.
+* Everyday words such as `this`, `that` and `it` can no longer be names on their own. Names such as `this month` still work.
+* Obsidian’s excluded files are left out of the variable list.
+* Definitions have a light tint instead of bold, glow and underline, so text no longer shifts as you type.
+* Colors follow your theme and skip red and orange. The color picker now sets the hue. Each name’s color is assigned afresh once.
+* Cmd/Ctrl+click a name to go to its definition (add Alt to open it beside the note).
+* Alt+click and other modified clicks work on names again.
+* `Insert variable…` opens again on current Obsidian versions.
+* A faded result is inserted when you release, so you can slide off to cancel.
+
+At home in Obsidian
+
+* The Variables pane groups names by note, one line each, with a clear button, a conflicts filter, a right-click menu, and dragging into notes.
+* The value bubble waits a moment, stays quiet when it would only repeat the line, and matches on hover.
+* When notes disagree, a short message appears where the result would be. Click it to pick a value.
+* `Summarize table…` is now a menu with checkmarks.
+
+Tidier
+
+* Settings are reordered, say “result” throughout, and hide options that are switched off.
+* Commands renamed: `Show variables`, `Go to variable definition…`, `Show release notes`. Hotkeys are kept.
+* After an update, a small notice replaces the popup.
+
 ## 0.2.4
 
 New features

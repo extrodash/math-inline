@@ -1,5 +1,5 @@
 "use strict";
-// Math Inline 0.2.4 — quick math inside Obsidian. Plain JS, no eval, no AI.
+// Math Inline 0.2.5 — quick math inside Obsidian. Plain JS, no eval, no AI.
 // The engine (top half) has no Obsidian imports so it can be tested in Node.
 
 // =====================================================================
@@ -639,6 +639,8 @@ function cutsExpression(prev, first) {
 // parses completely and contains a real operation. Silence (null) beats a wrong answer.
 function evaluateBefore(text, o = {}) {
   const all = tokenize(text, o.vars);
+  // Asks "would this answer if the conflict were settled?", so a conflict is only reported where a result belongs.
+  if (o.assumeConflicts) for (const t of all) if (t.t === "conflict") t.t = "var";
   // Never answer just the tail of "rate + 2 * 3" if rate has competing values.
   if (!all.length || all.some((t) => t.t === "conflict")) return null;
   for (let k = Math.max(0, all.length - 60); k < all.length; k++) {
@@ -780,11 +782,16 @@ const RESERVED = new Set([
   "till", "is", "equal", "equals", "fl", "m",
 ]);
 
+// Everyday words that may not be a whole name, so ordinary sentences never light up. "this month" is still fine.
+const PROSE = new Set(["this", "that", "these", "those", "it", "he", "she", "they",
+  "we", "you", "i", "there", "here", "what", "which", "who", "other"]);
+
 // A name may not be, or start with, a word the parser reads. Starting with one would let the name
 // swallow a phrase such as "cube root of 27" or "divide by".
-const isReservedName = (key) => RESERVED.has(key) || RESERVED.has(key.split(" ")[0]);
+const isReservedName = (key) => PROSE.has(key) || RESERVED.has(key) || RESERVED.has(key.split(" ")[0]);
 
 function reservedMeaning(word) {
+  if (PROSE.has(word)) return "an everyday word";
   if (MONTHS.includes(word) || MONTHS_FULL.includes(word) || word === "sept") return "a month";
   if (isNumberWord(word)) return "a number";
   if (Object.keys(U).some((u) => u.toLowerCase() === word)) return "a unit";
@@ -804,8 +811,8 @@ function parseDefinition(line, o = {}, lineNumber = 0) {
   const expr = m[2].split(/=|\bequals?\b|\bis\b/i)[0].trim();
   if (!expr) return null;
   if (name.length > 40 || isReservedName(key)) {
-    // Don't flag ordinary sentences or worked sums like "one plus two = three".
-    if (o.warnings && (viaEquals || evaluateExpression(expr)) && evaluateBefore(name) == null) {
+    // Don't flag ordinary sentences ("This is 5") or worked sums like "one plus two = three".
+    if (o.warnings && (viaEquals || (!PROSE.has(key) && evaluateExpression(expr))) && evaluateBefore(name) == null) {
       const first = name.split(" ")[0];
       const warning = isReservedName(key)
         ? `“${first}” is ${reservedMeaning(first.toLowerCase())}. Start the name with another word.`
@@ -969,8 +976,9 @@ class VariableIndex {
 //   localDefs   fresh definitions from the editor text of that note
 //   useOthers   false limits lookup to the note itself
 //   fromLine    0-based line of the expression, so definitions above it win
+//   assumeConflicts  settle every conflict with its first value (used to ask whether a result would exist)
 // Returns { empty, vars, resolve, list, entries }. `vars` goes to tokenize()/evaluateBefore().
-function createVars({ index = null, localPath = null, localDefs = [], useOthers = true, fromLine = Infinity } = {}) {
+function createVars({ index = null, localPath = null, localDefs = [], useOthers = true, fromLine = Infinity, assumeConflicts = false } = {}) {
   const other = useOthers ? index : null;
   const cache = new Map(), busy = new Set(), merged = new Map(), conflicts = new Map();
   const groupedDefs = new WeakMap();
@@ -1058,6 +1066,7 @@ function createVars({ index = null, localPath = null, localDefs = [], useOthers 
     }
     if (pool.some((h) => !sameValue(h.res.val, pool[0].res.val))) {
       const options = pool.map((h) => ({ path: h.p, def: h.def, val: h.res.val, grouped: h.res.grouped, decimals: h.res.decimals }));
+      if (assumeConflicts) return { status: "ok", ...pool[0].res, def: pool[0].def, path: pool[0].p, local: false, count: pool.length };
       return { status: "conflict", name: pool[0].def.name, paths: pool.map((h) => h.p), options };
     }
     return { status: "ok", ...pool[0].res, def: pool[0].def, path: pool[0].p, local: false, count: pool.length };
@@ -1135,6 +1144,23 @@ function createVars({ index = null, localPath = null, localDefs = [], useOthers 
     },
   };
 }
+// A name in a sentence is just a word. It is a variable when the line does math with it.
+function usedAsMath(text, from, to) {
+  const before = text.slice(0, from), after = text.slice(to);
+  if (text.includes("=") || !(before + after).trim()) return true;
+  // "**rent**" is emphasis, not multiplication.
+  if (/(?:^|\s)\*{1,3}$/.test(before) && /^\*{1,3}(?:[\s.,;:!?)]|$)/.test(after)) return false;
+  return /\S\s*[+*×÷^(]\s*$|\S\s+[-−/]\s+$/.test(before) ||
+    /^\s*[+*×÷^]|^\s+[-−/]\s|^\s+(?:equals?|is)\s*$/i.test(after);
+}
+
+// True when `value` is already written out in `text`, so a bubble would only repeat it.
+function valueShown(text, value) {
+  const plain = (s) => s.replace(/,/g, "").toLowerCase();
+  const literal = plain(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\p{L}\\p{N}.$€£¥₹₩])${literal}(?![\\p{L}\\p{N}%]|\\.\\d)`, "u").test(plain(text));
+}
+
 // A definition displays its own result. References on the same line see the previous value.
 // Positions are UTF-16 offsets, like CodeMirror's. Decorations never change the note.
 function variableTokens(text, line, scope, definition, warning, opts = {}) {
@@ -1151,7 +1177,8 @@ function variableTokens(text, line, scope, definition, warning, opts = {}) {
       // An unresolved "name is prose" isn't a mathematical definition.
       if (warning || value || sign?.[1] === "=") {
         const message = warning ? warning.warning : value ? formatVariable(value, opts) : "No value yet";
-        tokens.push({ from, to, kind: warning ? "warning" : "definition", message });
+        const quiet = !!value && !warning && valueShown(text.slice(to), message);
+        tokens.push({ from, to, kind: warning ? "warning" : "definition", message, ...(quiet && { quiet }) });
         start = to;
         if (sign) {
           start += sign[0].length;
@@ -1161,20 +1188,23 @@ function variableTokens(text, line, scope, definition, warning, opts = {}) {
     }
   }
   if (scope.empty) return tokens;
-  const words = /`[^`]*`|[\p{L}_][\p{L}\p{N}_]*/gu;
+  const words = /`[^`]*`|\[\[[^\]]*\]\]|[\p{L}_][\p{L}\p{N}_]*/gu; // code and [[links]] are left alone
   words.lastIndex = start;
   let word;
   while ((word = words.exec(text))) {
-    if (word[0].startsWith("`")) continue;
+    if (word[0].startsWith("`") || word[0].startsWith("[[")) continue;
     const from = word.index;
     const hit = scope.lookup(text, from, line);
     if (!hit) continue;
     const to = from + hit.name.length;
     const r = hit.result, conflict = r.status === "conflict";
+    const inDefinition = definition && scope.valueOfDefinition(definition);
+    if (!r.local && !inDefinition && !usedAsMath(text, from, to)) { words.lastIndex = to; continue; }
     const message = conflict
       ? r.options.map((v) => formatVariable(v, opts) + " (" + v.path.replace(/\.md$/i, "") + ")").join(" or ")
       : formatVariable(r, opts);
-    tokens.push({ from, to, kind: conflict ? "conflict" : "reference", message });
+    const target = conflict ? null : { path: r.path, line: r.def.line }; // where Cmd/Ctrl+click goes
+    tokens.push({ from, to, kind: conflict ? "conflict" : "reference", message, ...(target && { target }) });
     words.lastIndex = to;
   }
   return tokens;
@@ -1184,9 +1214,34 @@ function spacedName(name, left, right) {
   return (NAME_CHAR_RE.test(left) ? " " : "") + name + (NAME_CHAR_RE.test(right) ? " " : "");
 }
 
+// The code only picks a hue. The stylesheet picks a lightness that reads well on each theme.
+const DEFAULT_HUE = 257; // blue
+
+// OKLCH hue of a #rrggbb color, or null for grays and anything else.
+function hueOf(hex) {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex);
+  if (!m) return null;
+  const [r, g, b] = m.slice(1).map((x) => parseInt(x, 16) / 255)
+    .map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const u = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  const x = 1.9779984951 * l - 2.428592205 * u + 0.4505937099 * s;
+  const y = 0.0259040371 * l + 0.7827717662 * u - 0.808675766 * s;
+  if (Math.hypot(x, y) < 0.02) return null;
+  return (Math.round(Math.atan2(y, x) * 180 / Math.PI) + 360) % 360;
+}
+
+// Ten hues, 26 degrees apart, starting at the chosen one. Hues 0 to 100 are left out: red, orange and amber
+// mean errors and warnings.
+function variableHues(base = DEFAULT_HUE) {
+  const offset = base >= 100 ? base - 100 : 0;
+  return Array.from({ length: 10 }, (_, n) => 100 + (offset + n * 26) % 260);
+}
+
 const engine = {
-  tokenize, matchTrigger, evaluateBefore, parseCell, summarize, formatValue, SUMMARY_OPS,
-  variableTokens, spacedName,
+  hueOf, variableHues, tokenize, matchTrigger, evaluateBefore, parseCell, summarize, formatValue, SUMMARY_OPS,
+  variableTokens, spacedName, usedAsMath, valueShown,
   parseDefinition, isDefinitionStart, isLineStart, scanDefinitions, evaluateExpression, formatVariable, VariableIndex, createVars,
 };
 
@@ -1293,10 +1348,22 @@ function previewSummary(getLine, table, op, o) {
   return parts.join(" · ") || "No numeric columns";
 }
 
-const tables = { findTable, tableHasSummary, buildSummaryRow, previewSummary, splitRow };
+// The menu title for one operation, with its result, e.g. "Sum · $54.70".
+function summaryTitle(getLine, table, op, o) {
+  const label = op === "Std dev" ? "Std dev (sample)" : op;
+  const values = [];
+  for (let c = 0; c < table.width; c++) {
+    const r = columnResult(getLine, table, c, op, o);
+    if (r) values.push(r);
+  }
+  return `${label} · ${values.length === 1 ? values[0] : previewSummary(getLine, table, op, o)}`;
+}
+
+const tables = { findTable, tableHasSummary, buildSummaryRow, previewSummary, summaryTitle, splitRow };
 
 // Generated from CHANGELOG.md by npm run sync-release-notes.
 const RELEASE_NOTES = [
+  ["0.2.5","Variables stay out of your prose\n\n* A name from another note is colored only when the line does math with it. Your own note’s names are always colored.\n* Everyday words such as `this`, `that` and `it` can no longer be names on their own. Names such as `this month` still work.\n* Obsidian’s excluded files are left out of the variable list.\n* Definitions have a light tint instead of bold, glow and underline, so text no longer shifts as you type.\n* Colors follow your theme and skip red and orange. The color picker now sets the hue. Each name’s color is assigned afresh once.\n* Cmd/Ctrl+click a name to go to its definition (add Alt to open it beside the note).\n* Alt+click and other modified clicks work on names again.\n* `Insert variable…` opens again on current Obsidian versions.\n* A faded result is inserted when you release, so you can slide off to cancel.\n\nAt home in Obsidian\n\n* The Variables pane groups names by note, one line each, with a clear button, a conflicts filter, a right-click menu, and dragging into notes.\n* The value bubble waits a moment, stays quiet when it would only repeat the line, and matches on hover.\n* When notes disagree, a short message appears where the result would be. Click it to pick a value.\n* `Summarize table…` is now a menu with checkmarks.\n\nTidier\n\n* Settings are reordered, say “result” throughout, and hide options that are switched off.\n* Commands renamed: `Show variables`, `Go to variable definition…`, `Show release notes`. Hotkeys are kept.\n* After an update, a small notice replaces the popup."],
   ["0.2.4","New features\n\n* **What’s New** opens once after an update, shows changes from skipped versions, and can be opened again from the command palette. Automatic popups can be turned off in Behavior settings.\n* Variables. Name a value at the start of a line, like `rent = 1200 + 300`, then use it in any note: `rent * 12=` shows `18000`. Names can have spaces (`monthly rent`), are not case sensitive, and work with currency, units, percentages, and dates.\n* Variables can use other variables (`yearly = rent * 12`). A name defined in the note you are editing wins over the same name in other notes.\n* Type `@` to open a list of variables next to the cursor and pick one. Typing a new name at the start of a line offers to start a definition. The key can be changed to `;`.\n* Commands: `Insert variable…` opens a searchable picker without changing the note until you choose. `Browse variables…` lists the current note first, shows formulas and conflicting sources, and jumps to a definition.\n* `Open Variables pane` docks the same searchable list in the right sidebar and updates it as you type or switch notes.\n* `rent is 1200` defines a variable too, following the \"Treat `is` as equals\" setting.\n* Tables declare variables: the first column holds names and the next value column holds values, so a row `| rent | 900 |` is the same as `rent = 900`.\n* Conflicts. When notes disagree on a name, the notes closest in the folder tree win. If the closest still disagree, the status bar says which notes differ, and the `@` list shows one row per note. Picking a row writes `name = value` above the current line, so the note has its own answer. In a table cell, picking a conflicting value inserts just the value so the table stays intact.\n* `rent =` after other text, or `rent equals`, shows the value of a lone variable.\n* Variables are highlighted in the editor. Place the cursor on a name to see its value, conflicting sources or a naming warning. Drag a name on desktop to copy it.\n* Settings: choose a variable color, hide highlights, change the variable key, limit lookup to this note, or disable variables. Disabling sharing stops vault-wide indexing.\n* Inline results can be hidden independently. Click or tap a faded answer to insert it, or use your configured key.\n\nFixes\n\n* Calculations with a conflicting name no longer return an answer for just the tail of the expression.\n* Changes in other notes refresh open previews. A formula referring back to the open note uses live values instead of an older saved copy."],
   ["0.2.3","Fixes\n\n* The status bar no longer flickers while typing. Only edits inside a table with a summary row are tracked, and \"Summary pending…\" shows only while the cursor is still in that table.\n* Words the parser does not know no longer shorten the expression. `two hundred and five plus one=` used to show `six`. An expression cut in the middle now shows nothing.\n* The old name \"Inline Math\" is gone from the README, the Hotkeys hint, and the code.\n\nImprovements\n\n* Triggers: `equal` and `is` work like `equals` and `=`. `is` can be turned off with \"Treat `is` as equals\" under Behavior.\n* Operator synonyms: `add`, `subtract`, `multiply`, `multiply by`, `divide`, `divide by`. These are infix only (`ten subtract three=`). Prefix forms such as `add 2 and 3` are not supported.\n* Negative number words: `negative five plus ten=` and `minus five plus ten=` show `five`.\n* Decimals in words: `three point five times two=` shows `seven`.\n* British `and` in numbers: `two hundred and five` is 205, `one thousand and five` is 1005.\n* Non-whole results of word input are spelled out when they have up to 3 decimals: `five divided by two=` shows `two point five`. Longer decimals stay in digits.\n\nNew features\n\n* Table summaries Median, Range, and Std dev (sample, n−1). Range and Std dev skip temperature columns.\n* `cube root of 27=` shows `3`, and `cbrt(27)` works like `sqrt`."],
   ["0.2.2","- Plugin name in README changed to Math Inline"],
@@ -1335,8 +1402,11 @@ try { obs = require("obsidian"); } catch (e) { obs = null; }
 if (!obs) {
   module.exports = { engine, tables, releaseNotes, releaseUpdate }; // Node tests
 } else {
-  const { Plugin, ItemView, Modal, Component, MarkdownRenderer, PluginSettingTab, Setting, SuggestModal, EditorSuggest, TFile, Platform, setIcon, moment, editorInfoField } = obs;
-  const { ViewPlugin, Decoration, WidgetType, keymap, showTooltip } = require("@codemirror/view");
+  const {
+    Plugin, ItemView, Modal, Component, MarkdownRenderer, PluginSettingTab, Setting, SuggestModal, EditorSuggest, TFile, Platform,
+    Keymap, Menu, Notice, SearchComponent, setIcon, setTooltip, moment, editorInfoField,
+  } = obs;
+  const { ViewPlugin, Decoration, WidgetType, keymap, showTooltip, hoverTooltip } = require("@codemirror/view");
   const { Prec, Annotation, Transaction, StateField, StateEffect } = require("@codemirror/state");
   const { syntaxTree } = require("@codemirror/language");
 
@@ -1345,6 +1415,7 @@ if (!obs) {
     showResultsInline: true,
     highlightVariables: true,
     variableColor: "#3984e6",
+    distinctVariableColors: true,
     ghostColor: "faint",
     ghostCustomColor: "#888888",
     ghostItalic: true,
@@ -1358,6 +1429,7 @@ if (!obs) {
     variableTrigger: "@",
   };
 
+  const NAME_MIME = "application/x-math-inline"; // marks a drag that carries a variable name
   const selfEdit = Annotation.define();
   const refreshMath = StateEffect.define();
   const setInspection = StateEffect.define();
@@ -1395,20 +1467,26 @@ if (!obs) {
     const viaEquals = /=\s*$/.test(m[0]);
     const defStart = s.variables && viaEquals && isDefinitionStart(m[1]);
     const cv = s.variables ? plugin.varsAt(state, line.number - 1) : null;
-    const res = evaluateBefore(m[1].split("|").pop(), {
-      maxDecimals: s.maxDecimals,
-      formatDate: (d) => moment(d).format(s.dateFormat || "YYYY-MM-DD"),
+    const expr = m[1].split("|").pop();
+    const options = {
+      ...plugin.fmtOpts(),
       vars: cv ? cv.vars : null,
       allowBare: !defStart && (viaEquals || /\bequals?\s*$/i.test(m[0])), // "Cost: rent =" shows the value; "the rent is" stays quiet
-    });
-    if (res == null) {
-      // Say why nothing showed when notes disagree on a name used here.
-      const clash = cv ? cv.conflicts()[0] : null;
-      if (clash) plugin.setStatus(`“${clash.name}” differs between ${clash.paths.map((p) => p.replace(/\.md$/i, "")).join(" and ")}. Type ${s.variableTrigger}${clash.name} to pick one.`, 6000);
-      return null;
-    }
-    return { text: (m[2].length ? "" : " ") + res, pos: sel.head };
+    };
+    const res = evaluateBefore(expr, options);
+    const space = m[2].length ? "" : " ";
+    if (res != null) return { text: space + res, pos: sel.head };
+    // Say why nothing showed when notes disagree on a name, but only if settling it would give a result.
+    const clashes = cv ? cv.conflicts() : [];
+    if (!clashes.length) return null;
+    const settled = plugin.varsAt(state, line.number - 1, true);
+    if (evaluateBefore(expr, { ...options, vars: settled.vars, assumeConflicts: true }) == null) return null;
+    const clash = clashes.find((c) => expr.toLowerCase().includes(c.name.toLowerCase())) || clashes[0];
+    return { text: `${space}${clash.name} differs in ${new Set(clash.paths).size} notes`, pos: sel.head, conflict: clash };
   }
+
+  // The text a picked conflict value is written as.
+  const choiceValue = (option) => option.val.date ? isoDate(option.val.date) : formatVariable(option, { maxDecimals: 6 });
 
   // Summary rows for tables touched by the given positions. Pure: returns changes, never dispatches.
   // A table the cursor is still inside is not touched; its positions are returned in `keep`.
@@ -1443,16 +1521,20 @@ if (!obs) {
   }
 
   class GhostWidget extends WidgetType {
-    constructor(hit) { super(); this.hit = hit; }
-    eq(o) { return o.hit.text === this.hit.text && o.hit.pos === this.hit.pos; }
+    constructor(plugin, hit) { super(); this.plugin = plugin; this.hit = hit; }
+    eq(o) {
+      const choices = (hit) => hit.conflict ? hit.conflict.options.map((v) => v.path + choiceValue(v)).join() : "";
+      return o.hit.text === this.hit.text && o.hit.pos === this.hit.pos && choices(o.hit) === choices(this.hit);
+    }
     toDOM(view) {
       const el = view.dom.ownerDocument.createElement("span");
-      el.className = "math-inline-ghost";
+      el.className = "math-inline-ghost" + (this.hit.conflict ? " math-inline-ghost-conflict" : "");
       el.textContent = this.hit.text;
       el.setAttribute("aria-hidden", "true");
-      el.addEventListener("pointerdown", (e) => {
-        if (e.button !== 0 || view.state.readOnly) return;
-        e.preventDefault();
+      el.addEventListener("mousedown", (e) => e.preventDefault()); // keep the caret in place
+      el.addEventListener("click", () => { // on release, so sliding off cancels
+        if (view.state.readOnly) return;
+        if (this.hit.conflict) { new ConflictModal(this.plugin, view, this.hit).open(); return; }
         accept(view, this.hit);
         view.focus();
       });
@@ -1460,6 +1542,67 @@ if (!obs) {
     }
     ignoreEvent() { return true; }
   }
+
+  // One row per note that disagrees. Picking one gives this note its own answer.
+  class ConflictModal extends SuggestModal {
+    constructor(plugin, view, hit) {
+      super(plugin.app);
+      this.picker = plugin.picker;
+      this.view = view;
+      this.hit = hit;
+      this.source = view.state.doc; // not "doc": Obsidian's modals own that name
+      const { state } = view, getLine = (n) => state.doc.line(n + 1).text;
+      const info = editorInfoField && state.field(editorInfoField, false);
+      // A new line would break a Markdown table, so a table gets just the value.
+      this.literal = plugin.noteContext(info?.file, state.doc).nested ||
+        !!findTable(getLine, state.doc.lines, state.doc.lineAt(hit.pos).number - 1);
+      this.setPlaceholder(`Which ${hit.conflict.name}?`);
+      this.setInstructions([
+        { command: "↑↓", purpose: "to navigate" },
+        { command: "↵", purpose: "to use" },
+        { command: "esc", purpose: "to dismiss" },
+      ]);
+    }
+    getSuggestions(query) {
+      const q = query.trim().toLowerCase(), row = this.hit.conflict;
+      return row.options.filter((o) => o.path.toLowerCase().includes(q))
+        .map((option) => ({ type: "choice", row, option, literal: this.literal }));
+    }
+    renderSuggestion(item, el) { this.picker.renderSuggestion(item, el); }
+    onChooseSuggestion(item) {
+      const { view, hit } = this;
+      if (!view.dom.isConnected || view.state.doc !== this.source) {
+        new Notice(`The text changed. Type ${this.picker.plugin.settings.variableTrigger}${item.row.name} to pick a value.`);
+        return;
+      }
+      const line = view.state.doc.lineAt(hit.pos), value = choiceValue(item.option);
+      let changes;
+      if (this.literal) {
+        // Swap the name for the value in the cell before the cursor.
+        const end = hit.pos - line.from, start = line.text.lastIndexOf("|", end - 1) + 1;
+        const escaped = item.row.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const name = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "giu");
+        changes = { from: line.from + start, to: hit.pos, insert: line.text.slice(start, end).replace(name, () => value) };
+      } else {
+        const prefix = line.text.match(/^[\s>]*/)[0]; // stay inside a quote or callout
+        changes = { from: line.from, insert: `${prefix}${item.row.name} = ${value}\n` };
+      }
+      view.dispatch({ changes, userEvent: "input.complete" });
+      view.focus();
+    }
+  }
+
+  const BUBBLE_DELAY = 400;
+  // The same bubble serves the cursor and the mouse.
+  const bubble = (token) => ({
+    pos: token.from, end: token.to, above: true, arrow: false,
+    create(view) {
+      const dom = view.dom.ownerDocument.createElement("div");
+      dom.className = "math-inline-inspect";
+      dom.textContent = token.message;
+      return { dom };
+    },
+  });
 
   // Only decorate the visible lines. A selection change can reuse their values and ranges.
   class VariableView {
@@ -1469,25 +1612,41 @@ if (!obs) {
       this.rebuild();
       this.inspect();
       if (!Platform.isMobile) {
-        // Native drag copies a name, never the value or the whole definition.
+        const reference = (e) => Keymap.isModifier(e, "Mod") ? e.target.closest?.(".math-inline-reference") : null;
+        // Native drag copies a name, never the value or the whole definition. Modified clicks stay with the editor.
         this.mouse = (e) => {
-          if (e.button === 0 && !e.shiftKey && this.dragTarget(e)) e.stopPropagation();
+          if (e.button !== 0) return;
+          if (reference(e)) { e.preventDefault(); e.stopPropagation(); return; }
+          if (!e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && this.dragTarget(e)) e.stopPropagation();
         };
+        // Cmd/Ctrl+click on a reference goes to its definition. Add Alt to open it beside this note.
+        this.click = (e) => {
+          const link = e.button === 0 && reference(e);
+          if (!link) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const at = view.posAtDOM(link);
+          const token = this.tokens.find((t) => t.target && t.from <= at && at < t.to);
+          if (token) plugin.openVariable(token.target, e.altKey ? "split" : false);
+        };
+        // The underline shows only while Cmd/Ctrl is held. A data attribute survives CodeMirror's class updates.
+        this.mod = (e) => view.dom.toggleAttribute("data-math-mod", !!Keymap.isModifier(e, "Mod"));
+        this.window = view.dom.ownerDocument.defaultView;
+        for (const type of ["keydown", "keyup", "blur"]) this.window.addEventListener(type, this.mod);
         this.drag = (e) => {
           const target = this.dragTarget(e);
           if (!target || !e.dataTransfer) return;
           e.stopPropagation();
-          this.dragName = target.dataset.mathName;
-          e.dataTransfer.setData("text/plain", this.dragName);
+          e.dataTransfer.setData("text/plain", target.dataset.mathName);
+          e.dataTransfer.setData(NAME_MIME, target.dataset.mathName);
           e.dataTransfer.effectAllowed = "copy";
         };
-        this.end = () => { this.dragName = null; };
+        // Names can also be dragged in from the Variables pane.
         this.drop = (e) => {
-          if (!this.dragName) return;
+          const name = e.dataTransfer?.getData(NAME_MIME);
+          if (!name) return;
           e.preventDefault();
           e.stopPropagation();
-          const name = this.dragName;
-          this.end();
           const at = view.posAtCoords({ x: e.clientX, y: e.clientY });
           if (at == null || view.state.readOnly || inCode(view.state, at)) return;
           const line = view.state.doc.lineAt(at), ch = at - line.from;
@@ -1497,11 +1656,11 @@ if (!obs) {
           view.focus();
         };
         this.over = (e) => {
-          if (!this.dragName || !e.dataTransfer) return;
+          if (!e.dataTransfer?.types.includes(NAME_MIME)) return;
           e.preventDefault();
           e.dataTransfer.dropEffect = "copy";
         };
-        this.events = { mousedown: this.mouse, dragstart: this.drag, dragover: this.over, dragend: this.end, drop: this.drop };
+        this.events = { mousedown: this.mouse, click: this.click, mousemove: this.mod, dragstart: this.drag, dragover: this.over, drop: this.drop };
         for (const [type, handler] of Object.entries(this.events)) view.contentDOM.addEventListener(type, handler, true);
       }
     }
@@ -1524,6 +1683,8 @@ if (!obs) {
       const scope = createVars({ index: plugin.index, localPath: nc.path, localDefs: data.defs, useOthers: s.sharedVariables });
       if (scope.empty && !data.warnings.size) return;
       const ranges = [], opts = plugin.fmtOpts();
+      // New names take colors in the order this note declares them.
+      for (const d of data.defs) if (scope.valueOfDefinition(d)) plugin.variableHue(d.key);
       let last = 0;
       for (const { from, to } of view.visibleRanges) {
         const end = doc.lineAt(to).number;
@@ -1537,9 +1698,12 @@ if (!obs) {
             const a = line.from + hit.from, b = line.from + hit.to;
             if (inCode(state, a + 1)) continue;
             const attributes = {};
+            if (hit.kind === "definition" || hit.kind === "reference") {
+              const hue = plugin.variableHue(line.text.slice(hit.from, hit.to).toLowerCase());
+              if (hue != null) attributes.style = "--math-inline-hue: " + hue;
+            }
             if (hit.message) {
               this.tokens.push({ ...hit, from: a, to: b, line: n });
-              attributes.title = hit.message;
               if (!Platform.isMobile && hit.kind !== "warning" && !state.readOnly) {
                 attributes.draggable = "true";
                 attributes["data-math-name"] = line.text.slice(hit.from, hit.to);
@@ -1556,25 +1720,17 @@ if (!obs) {
       const { view } = this, { state } = view, sel = state.selection.main;
       const line = state.doc.lineAt(sel.head).number;
       const hit = view.hasFocus && sel.empty && state.selection.ranges.length === 1 && !view.composing &&
-        (this.tokens.find((t) => t.from <= sel.head && sel.head <= t.to) ||
+        (this.tokens.find((t) => !t.quiet && t.from <= sel.head && sel.head <= t.to) ||
          this.tokens.find((t) => t.line === line && t.kind === "warning"));
       const current = state.field(inspection, false);
       clearTimeout(this.tipTimer);
       if (!hit && !current) return;
       // Publish after the view update. The editor owns placement, scrolling and cleanup.
+      // The wait means arrowing through a line never flashes a bubble.
       this.tipTimer = setTimeout(() => {
         if (!view.dom.isConnected || view.state.doc !== state.doc || view.state.selection.main.head !== sel.head) return;
-        const tip = hit && view.hasFocus ? {
-          pos: hit.from, end: hit.to, above: true, arrow: true,
-          create() {
-            const dom = view.dom.ownerDocument.createElement("div");
-            dom.className = "math-inline-inspect";
-            dom.textContent = hit.message;
-            return { dom };
-          },
-        } : null;
-        view.dispatch({ effects: setInspection.of(tip) });
-      }, hit ? 80 : 0);
+        view.dispatch({ effects: setInspection.of(hit && view.hasFocus ? bubble(hit) : null) });
+      }, hit ? BUBBLE_DELAY : 0);
     }
 
     update(u) {
@@ -1587,57 +1743,48 @@ if (!obs) {
     destroy() {
       clearTimeout(this.tipTimer);
       for (const [type, handler] of Object.entries(this.events || {})) this.view.contentDOM.removeEventListener(type, handler, true);
+      if (this.window) for (const type of ["keydown", "keyup", "blur"]) this.window.removeEventListener(type, this.mod);
     }
   }
 
-  class SummaryModal extends SuggestModal {
-    constructor(plugin, editor) {
-      super(plugin.app);
-      this.plugin = plugin;
-      this.editor = editor;
-      this.getLine = (n) => editor.getLine(n);
-      this.table = plugin.tableAt(editor);
-      this.setPlaceholder("Summarize table with…");
-      this.setInstructions([
-        { command: "↑↓", purpose: "to navigate" },
-        { command: "↵", purpose: "to apply" },
-        { command: "esc", purpose: "to dismiss" },
-      ]);
+  function toggleSummary(plugin, editor, op) {
+    const t = plugin.tableAt(editor);
+    if (!t) return;
+    const getLine = (n) => editor.getLine(n);
+    const lineEnd = (l) => ({ line: l, ch: editor.getLine(l).length });
+    const removeRow = (line) => editor.replaceRange("", lineEnd(line - 1), lineEnd(line));
+    if (!op) {
+      // Bottom-up so earlier line numbers stay valid.
+      for (const s of [...t.summaries].reverse()) removeRow(s.line);
+      return;
     }
-    getSuggestions(q) {
-      const items = SUMMARY_OPS.map((op) => ({ op, label: op }));
-      if (this.table.summaries.length) items.push({ op: null, label: "Remove all summaries" });
-      const lq = q.toLowerCase();
-      return items.filter((x) => x.label.toLowerCase().includes(lq));
+    // Choosing an active summary turns it off; choosing an inactive one adds it below the table.
+    const own = t.summaries.find((s) => s.op === op);
+    if (own) { removeRow(own.line); return; }
+    editor.replaceRange("\n" + buildSummaryRow(getLine, t, op, plugin.fmtOpts()), lineEnd(t.bottom));
+  }
+
+  function openSummaryMenu(plugin, editor) {
+    const table = plugin.tableAt(editor);
+    if (!table) return;
+    const getLine = (n) => editor.getLine(n), opts = plugin.fmtOpts();
+    const menu = new Menu();
+    for (const op of SUMMARY_OPS) {
+      menu.addItem((item) => {
+        item.setTitle(summaryTitle(getLine, table, op, opts)).onClick(() => toggleSummary(plugin, editor, op));
+        if (table.summaries.some((s) => s.op === op)) item.setChecked(true);
+      });
     }
-    renderSuggestion(item, el) {
-      el.addClass("mod-complex");
-      const content = el.createDiv("suggestion-content");
-      content.createDiv({ cls: "suggestion-title", text: item.label });
-      if (item.op) {
-        const preview = previewSummary(this.getLine, this.table, item.op, this.plugin.fmtOpts());
-        content.createDiv({ cls: "suggestion-note", text: item.op === "Std dev" ? `Sample (n−1) · ${preview}` : preview });
-      }
-      if (item.op && this.table.summaries.some((s) => s.op === item.op)) {
-        const aux = el.createDiv("suggestion-aux");
-        setIcon(aux.createSpan({ cls: "suggestion-flair", attr: { "aria-label": "Current" } }), "check");
-      }
+    if (table.summaries.length) {
+      menu.addSeparator();
+      menu.addItem((item) => {
+        item.setTitle("Remove all summaries").setIcon("trash").onClick(() => toggleSummary(plugin, editor, null));
+        item.setWarning?.(true);
+      });
     }
-    onChooseSuggestion(item) {
-      const t = this.table, ed = this.editor;
-      const lineEnd = (l) => ({ line: l, ch: ed.getLine(l).length });
-      const removeRow = (line) => ed.replaceRange("", lineEnd(line - 1), lineEnd(line));
-      if (!item.op) {
-        // Bottom-up so earlier line numbers stay valid.
-        for (const s of [...t.summaries].reverse()) removeRow(s.line);
-        return;
-      }
-      // Selecting an active summary turns it off; selecting an inactive one adds it below the table.
-      const own = t.summaries.find((s) => s.op === item.op);
-      if (own) { removeRow(own.line); return; }
-      const row = buildSummaryRow(this.getLine, t, item.op, this.plugin.fmtOpts());
-      ed.replaceRange("\n" + row, lineEnd(t.bottom));
-    }
+    const cm = editor.cm, at = cm?.coordsAtPos(cm.state.selection.main.head);
+    const doc = cm ? cm.dom.ownerDocument : document;
+    menu.showAtPosition(at ? { x: at.left, y: at.bottom } : { x: doc.defaultView.innerWidth / 2, y: doc.defaultView.innerHeight / 3 }, doc);
   }
 
   const noteName = (path) => (path || "").split("/").pop().replace(/\.md$/i, "");
@@ -1705,7 +1852,11 @@ if (!obs) {
       const r = item.row;
       el.addClass("mod-complex");
       const content = el.createDiv("suggestion-content");
-      content.createDiv({ cls: "suggestion-title", text: r.name });
+      const title = content.createDiv({ cls: "suggestion-title", text: r.name });
+      if (item.type === "variable") {
+        title.addClass("math-inline-reference");
+        paint(title, this.plugin.variableHue(r.key));
+      }
       const aux = el.createDiv("suggestion-aux");
       if (item.type === "choice") {
         content.createDiv({ cls: "suggestion-note", text: item.option.path + (item.literal ? " · inserts value" : ` · writes ${r.name} = …`) });
@@ -1724,7 +1875,7 @@ if (!obs) {
       let text = item.type === "create" ? item.name + " = " : item.row.name;
       let prefix = "";
       if (item.type === "choice") {
-        const value = item.option.val.date ? isoDate(item.option.val.date) : formatVariable(item.option, { maxDecimals: 6 });
+        const value = choiceValue(item.option);
         // A new line would break a Markdown table. Use the selected value in that cell only.
         if (item.literal) text = value;
         else prefix = line.match(/^\s*/)[0] + item.row.name + " = " + value + "\n";
@@ -1758,13 +1909,18 @@ if (!obs) {
           this.inputEl.value = typed.query;
         }
       }
-      this.doc = editor.cm?.state.doc;
+      this.source = editor.cm?.state.doc; // not "doc": Obsidian's modals own that name
       this.setPlaceholder("Insert a variable…");
+      this.setInstructions([
+        { command: "↑↓", purpose: "to navigate" },
+        { command: "↵", purpose: "to insert" },
+        { command: "esc", purpose: "to dismiss" },
+      ]);
     }
     getSuggestions(query) { return this.picker.getSuggestions({ ...this.ctx, query }); }
     renderSuggestion(item, el) { this.picker.renderSuggestion(item, el); }
     onChooseSuggestion(item) {
-      if (this.ctx.editor.cm?.state.doc === this.doc) this.picker.insert(item, this.ctx);
+      if (this.ctx.editor.cm?.state.doc === this.source) this.picker.insert(item, this.ctx);
     }
   }
 
@@ -1790,15 +1946,24 @@ if (!obs) {
     return rows.filter((r) => !q || r.key.includes(q) || r.path.toLowerCase().includes(q));
   }
 
-  function renderVariable(r, el, opts) {
+  function paint(el, hue) {
+    if (hue != null) el.style.setProperty("--math-inline-hue", hue);
+  }
+
+  // The formula, when it says more than the value does.
+  const formulaOf = (r, value) => {
+    const compact = (s) => s.replace(/[\s,]/g, "").toLowerCase();
+    return compact(r.expr) !== compact(value) ? r.expr : null;
+  };
+
+  function renderVariable(r, el, opts, hue) {
     el.addClass("mod-complex");
     const content = el.createDiv("suggestion-content");
     const value = formatVariable(r, opts) || "";
-    const compact = (s) => s.replace(/[\s,]/g, "").toLowerCase();
     const details = [r.source];
-    if (compact(r.expr) !== compact(value)) details.push(r.expr);
+    if (formulaOf(r, value)) details.push(r.expr);
     if (r.others) details.push("Different in " + r.others);
-    content.createDiv({ cls: "suggestion-title " + (r.conflict ? "math-inline-conflict" : "math-inline-definition"), text: r.name });
+    paint(content.createDiv({ cls: "suggestion-title " + (r.conflict ? "math-inline-conflict" : "math-inline-definition"), text: r.name }), hue);
     content.createDiv({ cls: "suggestion-note", text: details.join(" · ") });
     el.createDiv("suggestion-aux").createSpan({ cls: "math-inline-var-value", text: value });
   }
@@ -1817,10 +1982,11 @@ if (!obs) {
       if (!this.rows.length) this.emptyStateText = NO_VARIABLES;
     }
     getSuggestions(q) { return filterVariables(this.rows, q); }
-    renderSuggestion(r, el) { renderVariable(r, el, this.plugin.fmtOpts()); }
-    onChooseSuggestion(r) { return this.plugin.openVariable(r); }
+    renderSuggestion(r, el) { renderVariable(r, el, this.plugin.fmtOpts(), this.plugin.variableHue(r.key)); }
+    onChooseSuggestion(r, evt) { return this.plugin.openVariable(r, Keymap.isModEvent(evt)); }
   }
 
+  // Laid out like Backlinks and Outline: notes as collapsible groups, one line per variable.
   class VariablesPane extends ItemView {
     constructor(leaf, plugin) {
       super(leaf);
@@ -1832,13 +1998,34 @@ if (!obs) {
 
     async onOpen() {
       this.renderKey = null;
+      this.browsed = new Map(); // note path -> expanded, while browsing
+      this.found = new Map(); // the same while searching or filtering, where groups start expanded
+      this.onlyConflicts = false;
+      this.rows = [];
+      this.groups = [];
       this.contentEl.empty();
       this.contentEl.addClass("math-inline-variables-pane");
-      this.search = this.contentEl.createDiv("math-inline-pane-search").createEl("input", {
-        attr: { type: "search", placeholder: "Find a variable…", "aria-label": "Find a variable" },
+      const buttons = this.contentEl.createDiv("nav-header").createDiv("nav-buttons-container");
+      const button = (icon, label, run) => {
+        const el = buttons.createDiv({ cls: "clickable-icon nav-action-button", attr: { tabindex: "0", role: "button" } });
+        setIcon(el, icon);
+        setTooltip(el, label);
+        this.activate(el, run);
+        return el;
+      };
+      button("chevrons-down-up", "Collapse all", () => {
+        for (const path of this.groups) this.expanded().set(path, false);
+        this.render();
       });
+      this.conflictButton = button("alert-triangle", "Show only conflicts", () => {
+        this.onlyConflicts = !this.onlyConflicts;
+        this.found.clear();
+        this.render();
+      });
+      this.search = new SearchComponent(this.contentEl.createDiv("math-inline-pane-search"))
+        .setPlaceholder("Find a variable…")
+        .onChange(() => { this.found.clear(); this.render(); });
       this.list = this.contentEl.createDiv("math-inline-pane-list");
-      this.registerDomEvent(this.search, "input", () => this.render());
       this.plugin.panes.add(this);
       this.refresh();
     }
@@ -1850,29 +2037,104 @@ if (!obs) {
       this.render();
     }
 
+    filtering() { return this.onlyConflicts || !!this.search.getValue().trim(); }
+    expanded() { return this.filtering() ? this.found : this.browsed; }
+
+    // Click, Enter or Space.
+    activate(el, run) {
+      el.addEventListener("click", run);
+      el.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        run(e);
+      });
+    }
+
     render() {
-      const rows = filterVariables(this.rows, this.search.value);
-      const opts = this.plugin.fmtOpts();
+      const opts = this.plugin.fmtOpts(), filtering = this.filtering(), state = this.expanded();
+      const rows = filterVariables(this.rows, this.search.getValue()).filter((r) => !this.onlyConflicts || r.conflict);
       const message = !this.plugin.settings.variables ? "Variables are off in Math Inline settings."
         : this.rows.length ? "No matching variables." : NO_VARIABLES;
-      // Avoid rebuilding the list for edits that don't change any displayed value.
-      const key = JSON.stringify([message, rows.map((r) => [r.path, r.line, r.name, r.expr, r.source, r.others, formatVariable(r, opts)])]);
+      const groups = new Map();
+      for (const r of rows) {
+        if (!groups.has(r.path)) groups.set(r.path, []);
+        groups.get(r.path).push(r);
+      }
+      this.groups = [...groups.keys()];
+      this.conflictButton.toggleClass("is-active", this.onlyConflicts);
+      const isOpen = (path, list) => state.get(path) ?? (filtering || list[0].source === "This note");
+      // Avoid rebuilding the list for edits that don't change anything shown.
+      const key = JSON.stringify([message, [...groups].map(([path, list]) => [path, isOpen(path, list),
+        list.map((r) => [r.line, r.name, r.expr, r.source, r.others, formatVariable(r, opts), this.plugin.variableHue(r.key)])])]);
       if (key === this.renderKey) return;
       this.renderKey = key;
       this.list.empty();
-      if (!rows.length) this.list.createDiv({ cls: "math-inline-pane-empty", text: message });
-      for (const r of rows) {
-        const el = this.list.createEl("button", { cls: "suggestion-item math-inline-pane-row", attr: { type: "button" } });
-        renderVariable(r, el, opts);
-        el.addEventListener("click", () => this.plugin.openVariable(r));
-      }
+      if (!rows.length) this.list.createDiv({ cls: "pane-empty", text: message });
+      for (const [path, list] of groups) this.renderGroup(path, list, isOpen(path, list), opts);
+    }
+
+    // One row in Obsidian's own tree markup.
+    treeRow(parent, cls, flair) {
+      const item = parent.createDiv("tree-item");
+      const self = item.createDiv({ cls: "tree-item-self is-clickable " + cls, attr: { tabindex: "0", role: "button" } });
+      const inner = self.createDiv("tree-item-inner");
+      self.createDiv("tree-item-flair-outer").createSpan({ cls: "tree-item-flair", text: flair });
+      return { item, self, inner };
+    }
+
+    renderGroup(path, list, open, opts) {
+      const { item, self, inner } = this.treeRow(this.list, "mod-collapsible", String(list.length));
+      const icon = self.createDiv("tree-item-icon collapse-icon");
+      self.prepend(icon);
+      setIcon(icon, "right-triangle");
+      item.toggleClass("is-collapsed", !open);
+      icon.toggleClass("is-collapsed", !open);
+      self.setAttribute("aria-expanded", String(open));
+      inner.setText(list[0].source === "This note" ? "This note" : noteName(path));
+      setTooltip(self, (path || "").replace(/\.md$/i, ""), { placement: "left" });
+      this.activate(self, () => { this.expanded().set(path, !open); this.render(); });
+      if (!open) return;
+      const children = item.createDiv("tree-item-children");
+      for (const r of list) this.renderRow(children, r, opts);
+    }
+
+    renderRow(parent, r, opts) {
+      const value = formatVariable(r, opts) || "";
+      const { self, inner } = this.treeRow(parent, "math-inline-pane-row", value);
+      const name = inner.createSpan({ cls: r.conflict ? "math-inline-conflict" : "math-inline-definition", text: r.name });
+      paint(name, this.plugin.variableHue(r.key));
+      const details = [`${r.name} = ${formulaOf(r, value) ? `${r.expr} = ${value}` : value}`];
+      if (r.others) details.push("Different in " + r.others);
+      setTooltip(self, details.join("\n"), { placement: "left" });
+      this.activate(self, (e) => this.plugin.openVariable(r, Keymap.isModEvent(e)));
+      self.addEventListener("contextmenu", (e) => this.rowMenu(e, r, value));
+      if (Platform.isMobile) return;
+      self.setAttribute("draggable", "true");
+      self.addEventListener("dragstart", (e) => {
+        e.dataTransfer.setData("text/plain", r.name);
+        e.dataTransfer.setData(NAME_MIME, r.name);
+        e.dataTransfer.effectAllowed = "copy";
+      });
+    }
+
+    rowMenu(e, r, value) {
+      e.preventDefault();
+      const menu = new Menu();
+      const add = (title, icon, run, disabled = false) =>
+        menu.addItem((item) => item.setTitle(title).setIcon(icon).setDisabled(disabled).onClick(run));
+      const note = this.plugin.variableNote();
+      add("Insert at cursor", "text-cursor-input", () => this.plugin.insertVariable(r), !note?.editor || note.getMode?.() === "preview");
+      add("Go to definition", "go-to-file", () => this.plugin.openVariable(r));
+      add("Open in new tab", "file-plus", () => this.plugin.openVariable(r, "tab"));
+      add("Copy value", "copy", () => navigator.clipboard.writeText(value));
+      menu.showAtMouseEvent(e);
     }
   }
 
   class ReleaseNotesModal extends Modal {
     constructor(app, version, notes) {
       super(app);
-      this.setTitle("What’s New in Math Inline " + version);
+      this.setTitle("What’s new in Math Inline " + version);
       this.notes = notes;
     }
     async onOpen() {
@@ -1895,93 +2157,89 @@ if (!obs) {
   class MathInlineSettingTab extends PluginSettingTab {
     constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
     display() {
-      const { containerEl } = this;
-      const s = this.plugin.settings;
-      const save = async () => { await this.plugin.saveSettings(); };
+      const { containerEl, plugin } = this;
+      const s = plugin.settings;
+      const save = async () => { await plugin.saveSettings(); };
+      // For options that show or hide others.
+      const redraw = async () => { await save(); this.display(); };
+      const row = (name) => new Setting(containerEl).setName(name);
+      const heading = (name) => row(name).setHeading();
+      const toggle = (setting, key, after = save) =>
+        setting.addToggle((t) => t.setValue(s[key]).onChange(async (v) => { s[key] = v; await after(); }));
+      const rescan = async () => { await save(); plugin.refreshVariables(); };
       containerEl.empty();
 
-      new Setting(containerEl).setName("Ghost text").setHeading();
-      new Setting(containerEl)
-        .setName("Color")
-        .setDesc("Follows your theme. Themes can also set --math-inline-ghost-color.")
-        .addDropdown((d) => d
-          .addOptions({ faint: "Faint", muted: "Muted", accent: "Accent", custom: "Custom" })
-          .setValue(s.ghostColor)
-          .onChange(async (v) => { s.ghostColor = v; await save(); this.display(); }));
-      if (s.ghostColor === "custom") {
-        new Setting(containerEl).setName("Custom color")
-          .addColorPicker((c) => c.setValue(s.ghostCustomColor).onChange(async (v) => { s.ghostCustomColor = v; await save(); }));
+      // Everyday options first, with no heading.
+      toggle(row("Show results inline")
+        .setDesc("Show a result after a calculation. Turning this off keeps variables and table summaries."), "showResultsInline", redraw);
+      if (s.showResultsInline) {
+        row("Accept key")
+          .setDesc("Key that inserts the result. For any other key, bind “Math Inline: Insert result” in Settings → Hotkeys.")
+          .addDropdown((d) => d
+            .addOptions({ Tab: "Tab", ArrowRight: "→", Enter: "Enter", None: "None" })
+            .setValue(s.acceptKey)
+            .onChange(async (v) => { s.acceptKey = v; await save(); }));
       }
-      new Setting(containerEl).setName("Italic")
-        .addToggle((t) => t.setValue(s.ghostItalic).onChange(async (v) => { s.ghostItalic = v; await save(); }));
-      const preview = new Setting(containerEl).setName("Preview").setDesc("How a result looks in your editor.");
-      const p = preview.controlEl.createSpan({ cls: "math-inline-preview" });
-      p.createSpan({ text: "$7,959 / 9 =" });
-      p.createSpan({ cls: "math-inline-ghost", text: " $884.33" });
-
-      new Setting(containerEl).setName("Behavior").setHeading();
-      new Setting(containerEl)
-        .setName("Show what’s new after updates")
-        .setDesc("Open a one-time summary after Math Inline updates. Release notes are always available from the command palette.")
-        .addToggle((t) => t.setValue(s.showReleaseNotes).onChange(async (v) => { s.showReleaseNotes = v; await save(); }));
-      new Setting(containerEl)
-        .setName("Show results inline")
-        .setDesc("Show a suggestion after a calculation. Turn off to keep variables and table summaries without ghost text.")
-        .addToggle((t) => t.setValue(s.showResultsInline).onChange(async (v) => { s.showResultsInline = v; await save(); }));
-      new Setting(containerEl)
-        .setName("Accept key")
-        .setDesc("Key that turns the ghost into text. For any other key, bind “Math Inline: Insert result” in Settings → Hotkeys.")
-        .addDropdown((d) => d
-          .addOptions({ Tab: "Tab", ArrowRight: "→", Enter: "Enter", None: "None" })
-          .setValue(s.acceptKey)
-          .onChange(async (v) => { s.acceptKey = v; await save(); }));
-      new Setting(containerEl)
-        .setName("Treat `is` as equals")
-        .setDesc("Show the answer after a trailing “is”, as in “2+2 is”. Also lets “rent is 1200” name a variable.")
-        .addToggle((t) => t.setValue(s.isTrigger).onChange(async (v) => { s.isTrigger = v; await save(); this.plugin.docDefs = new WeakMap(); this.plugin.refreshVariables(); }));
-      new Setting(containerEl)
-        .setName("Max decimal places")
+      toggle(row(createFragment((f) => { f.appendText("Treat "); f.createEl("code", { text: "is" }); f.appendText(" as equals"); }))
+        .setDesc("Show the result after a trailing “is”, as in “2+2 is”. Also lets “rent is 1200” name a variable."),
+      "isTrigger", async () => { await save(); plugin.docDefs = new WeakMap(); plugin.refreshVariables(); });
+      row("Max decimal places")
         .setDesc("Currency always uses 2.")
         .addSlider((sl) => sl.setLimits(0, 10, 1).setValue(s.maxDecimals).setDynamicTooltip()
           .onChange(async (v) => { s.maxDecimals = v; await save(); }));
-      new Setting(containerEl)
-        .setName("Date format")
+      row("Date format")
         .setDesc("Moment.js format for date results.")
         .addMomentFormat((m) => m.setDefaultFormat("YYYY-MM-DD").setValue(s.dateFormat)
           .onChange(async (v) => { s.dateFormat = v || "YYYY-MM-DD"; await save(); }));
+      toggle(row("Show what’s new after updates")
+        .setDesc("Show a notice after Math Inline updates. Release notes are always available from the command palette."), "showReleaseNotes");
 
-      new Setting(containerEl).setName("Variables").setHeading();
-      containerEl.createEl("p", {
-        cls: "setting-item-description",
-        text: "Name a value at the start of a line, like rent = 1200 + 300. Then use rent in any note, as in rent * 12=. Type the variable key to pick from a list.",
-      });
-      new Setting(containerEl)
-        .setName("Use variables")
-        .addToggle((t) => t.setValue(s.variables).onChange(async (v) => { s.variables = v; await save(); this.plugin.refreshVariables(); }));
-      new Setting(containerEl)
-        .setName("Use variables from other notes")
-        .setDesc("Off keeps each note's variables to itself.")
-        .addToggle((t) => t.setValue(s.sharedVariables).onChange(async (v) => { s.sharedVariables = v; await save(); this.plugin.refreshVariables(); }));
-      new Setting(containerEl)
-        .setName("Highlight variables")
-        .setDesc("Show values at the cursor and flag conflicting or reserved names.")
-        .addToggle((t) => t.setValue(s.highlightVariables).onChange(async (v) => { s.highlightVariables = v; await save(); }));
-      new Setting(containerEl)
-        .setName("Variable color")
-        .addColorPicker((c) => c.setValue(s.variableColor).onChange(async (v) => { s.variableColor = v; await save(); }));
-      new Setting(containerEl)
-        .setName("Variable key")
-        .setDesc("Type this to open the list of variables. Bind “Math Inline: Insert variable” in Settings → Hotkeys for a shortcut.")
-        .addDropdown((d) => d
-          .addOptions({ "@": "@", ";": ";" })
-          .setValue(s.variableTrigger)
-          .onChange(async (v) => { s.variableTrigger = v; await save(); }));
+      heading("Variables")
+        .setDesc("Name a value at the start of a line, like rent = 1200 + 300. Then use rent in any note, as in rent * 12=.");
+      toggle(row("Use variables"), "variables", async () => { await rescan(); this.display(); });
+      if (s.variables) {
+        toggle(row("Use variables from other notes")
+          .setDesc("Off keeps each note's variables to itself. Excluded files are never read."), "sharedVariables", rescan);
+        toggle(row("Highlight variables")
+          .setDesc("Color names, show values at the cursor, and flag conflicting or reserved names."), "highlightVariables");
+        row("Variable key")
+          .setDesc("Type this to open the list of variables. Bind “Math Inline: Insert variable” in Settings → Hotkeys for a shortcut.")
+          .addDropdown((d) => d
+            .addOptions({ "@": "@", ";": ";" })
+            .setValue(s.variableTrigger)
+            .onChange(async (v) => { s.variableTrigger = v; await save(); }));
+      }
 
-      new Setting(containerEl).setName("Tables").setHeading();
-      new Setting(containerEl)
-        .setName("Keep summaries up to date")
-        .setDesc("Recalculate a table's summary row when its cells change.")
-        .addToggle((t) => t.setValue(s.autoUpdateSummaries).onChange(async (v) => { s.autoUpdateSummaries = v; await save(); }));
+      heading("Tables");
+      toggle(row("Keep summaries up to date")
+        .setDesc("Recalculate a table's summary row when its cells change."), "autoUpdateSummaries");
+
+      if (!s.showResultsInline && !s.variables) return;
+      heading("Appearance");
+      if (s.showResultsInline) {
+        row("Result color")
+          .setDesc("Follows your theme. Themes can also set --math-inline-ghost-color.")
+          .addDropdown((d) => d
+            .addOptions({ faint: "Faint", muted: "Muted", accent: "Accent", custom: "Custom" })
+            .setValue(s.ghostColor)
+            .onChange(async (v) => { s.ghostColor = v; await redraw(); }));
+        if (s.ghostColor === "custom") {
+          row("Custom result color")
+            .addColorPicker((c) => c.setValue(s.ghostCustomColor).onChange(async (v) => { s.ghostCustomColor = v; await save(); }));
+        }
+        toggle(row("Italic results"), "ghostItalic");
+        const preview = row("Preview").setDesc("How a result looks in your editor.");
+        const p = preview.controlEl.createSpan({ cls: "math-inline-preview" });
+        p.createSpan({ text: "$7,959 / 9 =" });
+        p.createSpan({ cls: "math-inline-ghost", text: " $884.33" });
+      }
+      if (s.variables) {
+        row("Variable color")
+          .setDesc("Sets the hue. The shade follows your light or dark theme.")
+          .addColorPicker((c) => c.setValue(s.variableColor).onChange(async (v) => { s.variableColor = v; await save(); }));
+        toggle(row("Color each variable differently")
+          .setDesc("Each new name takes the next of ten colors, starting at yours, and keeps it in every note."), "distinctVariableColors");
+      }
     }
   }
 
@@ -1989,6 +2247,8 @@ if (!obs) {
     async onload() {
       const savedData = await this.loadData();
       this.settings = Object.assign({}, DEFAULTS, savedData);
+      delete this.settings.variableColorOrder; // the old list was full of everyday words, so colors start over
+      this.colorSteps = new Map(Object.entries(this.settings.variableColors || {})); // name -> which color
       this.applyStyle();
       this.statusEl = this.addStatusBarItem();
       this.statusEl.hide();
@@ -2006,7 +2266,7 @@ if (!obs) {
         compute(state) {
           this.hit = solve(state, plugin);
           this.decorations = this.hit
-            ? Decoration.set([Decoration.widget({ widget: new GhostWidget(this.hit), side: 1 }).range(this.hit.pos)])
+            ? Decoration.set([Decoration.widget({ widget: new GhostWidget(plugin, this.hit), side: 1 }).range(this.hit.pos)])
             : Decoration.none;
         }
         update(u) {
@@ -2052,7 +2312,14 @@ if (!obs) {
 
       this.keyExt = [];
       const highlights = ViewPlugin.define((view) => new VariableView(view, plugin), { decorations: (v) => v.decorations });
-      this.registerEditorExtension([this.ghost, inspection, highlights, this.keyExt]);
+      const hover = hoverTooltip((view, pos, side) => {
+        const token = view.plugin(highlights)?.tokens.find((t) =>
+          t.from <= pos && pos <= t.to && !(pos === t.from && side < 0) && !(pos === t.to && side > 0));
+        // Nothing to add, or the cursor's bubble is already showing it.
+        if (!token || token.quiet || view.state.field(inspection, false)?.pos === token.from) return null;
+        return bubble(token);
+      }, { hoverTime: BUBBLE_DELAY, hideOnChange: true, hideOn: (tr) => !!tr.selection || tr.effects.some((e) => e.is(setInspection) && e.value) });
+      this.registerEditorExtension([this.ghost, inspection, highlights, hover, this.keyExt]);
 
       // Variables: an index of every note's definitions, kept up to date as notes change.
       this.picker = new VariableSuggest(this);
@@ -2099,7 +2366,7 @@ if (!obs) {
         editorCheckCallback: (checking, editor) => {
           const view = editor.cm;
           const p = view && view.plugin(this.ghost);
-          if (!p || !p.hit) return false;
+          if (!p || !p.hit || p.hit.conflict) return false;
           if (!checking) accept(view, p.hit);
           return true;
         },
@@ -2111,7 +2378,7 @@ if (!obs) {
         icon: "sigma",
         editorCheckCallback: (checking, editor) => {
           if (!this.tableAt(editor)) return false;
-          if (!checking) new SummaryModal(this, editor).open();
+          if (!checking) openSummaryMenu(this, editor);
           return true;
         },
       });
@@ -2130,7 +2397,7 @@ if (!obs) {
 
       this.addCommand({
         id: "open-variables-pane",
-        name: "Open Variables pane",
+        name: "Show variables",
         icon: "at-sign",
         callback: async () => {
           const ws = this.app.workspace;
@@ -2146,7 +2413,7 @@ if (!obs) {
 
       this.addCommand({
         id: "browse-variables",
-        name: "Browse variables…",
+        name: "Go to variable definition…",
         icon: "list",
         checkCallback: (checking) => {
           if (!this.settings.variables) return false;
@@ -2158,12 +2425,12 @@ if (!obs) {
       this.registerEvent(this.app.workspace.on("editor-menu", (menu, editor) => {
         if (!this.tableAt(editor)) return;
         menu.addItem((item) => item.setTitle("Summarize table…").setIcon("sigma").setSection("selection")
-          .onClick(() => new SummaryModal(this, editor).open()));
+          .onClick(() => openSummaryMenu(this, editor)));
       }));
 
       this.addCommand({
         id: "whats-new",
-        name: "What’s New",
+        name: "Show release notes",
         callback: () => this.openReleaseNotes(releaseNotes(this.manifest.version)),
       });
       this.addSettingTab(new MathInlineSettingTab(this.app, this));
@@ -2173,8 +2440,15 @@ if (!obs) {
       const update = releaseUpdate(this.manifest.version, savedData);
       if (!update) return;
       this.settings.lastReleaseVersion = update.version;
-      if (update.notes.length && this.settings.showReleaseNotes) this.openReleaseNotes(update.notes);
-      this.saveData(this.settings).catch((err) => console.warn("Math Inline could not save the release version.", err));
+      if (update.notes.length && this.settings.showReleaseNotes) this.announceUpdate(update);
+      this.persist().catch((err) => console.warn("Math Inline could not save the release version.", err));
+    }
+
+    // A notice that waits to be clicked, instead of a popup in the way of writing.
+    announceUpdate({ version, notes }) {
+      this.updateNotice = new Notice(`Math Inline updated to ${version}. Click to see what’s new.`, 15000);
+      const el = this.updateNotice.containerEl || this.updateNotice.noticeEl;
+      el.addEventListener("click", () => this.openReleaseNotes(notes));
     }
 
     openReleaseNotes(notes) {
@@ -2186,12 +2460,15 @@ if (!obs) {
     onunload() {
       this.unloaded = true;
       this.releaseModal?.close();
+      this.updateNotice?.hide();
       this.generation++;
       clearTimeout(this.statusTimer);
       clearTimeout(this.refreshTimer);
       clearTimeout(this.paneTimer);
+      if (this.colorTimer) { clearTimeout(this.colorTimer); this.persist(); } // a color assigned in the last second
       for (const timer of this.queuedFiles.values()) clearTimeout(timer);
-      document.body.style.removeProperty("--math-inline-variable-color");
+      document.body.style.removeProperty("--math-inline-hue");
+      document.body.style.removeProperty("--math-inline-chroma");
       document.body.style.removeProperty("--math-inline-ghost-color");
       document.body.style.removeProperty("--math-inline-ghost-font-style");
     }
@@ -2213,6 +2490,24 @@ if (!obs) {
     }
 
     // ---- Variables ----
+    // The hue for a name, or null when per-variable colors are off. A new name takes the next color and is saved.
+    variableHue(key) {
+      if (!this.settings.distinctVariableColors) return null;
+      let step = this.colorSteps.get(key);
+      if (step === undefined) {
+        step = this.colorSteps.size % this.hues.length;
+        this.colorSteps.set(key, step);
+        clearTimeout(this.colorTimer);
+        this.colorTimer = setTimeout(() => { this.colorTimer = null; this.persist(); }, 1000);
+      }
+      return this.hues[step];
+    }
+
+    persist() {
+      this.settings.variableColors = Object.fromEntries(this.colorSteps);
+      return this.saveData(this.settings);
+    }
+
     sharing() { return this.settings.variables && this.settings.sharedVariables; }
 
     refreshPanes() {
@@ -2245,9 +2540,11 @@ if (!obs) {
     async indexFile(file, generation) {
       if (!this.sharing() || generation !== this.generation) return;
       const path = file.path;
-      let defs;
-      try { defs = this.scan(await this.app.vault.cachedRead(file)); }
-      catch (e) { defs = []; }
+      let defs = [];
+      try {
+        // Obsidian's "Excluded files" stay out of the list. The method is undocumented, hence the guard.
+        if (!this.app.metadataCache.isUserIgnored?.(path)) defs = this.scan(await this.app.vault.cachedRead(file));
+      } catch (e) { defs = []; }
       if (generation !== this.generation || this.app.vault.getAbstractFileByPath(path) !== file) return;
       if (!sameDefs(this.index.files.get(path) || [], defs)) this.index.set(path, defs);
     }
@@ -2293,7 +2590,7 @@ if (!obs) {
     }
 
     // Variable lookup for the ghost answer at a line of an editor state.
-    varsAt(state, lineIdx) {
+    varsAt(state, lineIdx, assumeConflicts = false) {
       const s = this.settings;
       const info = editorInfoField ? state.field(editorInfoField, false) : null;
       const nc = this.noteContext(info && info.file ? info.file : null, state.doc);
@@ -2303,6 +2600,7 @@ if (!obs) {
         localDefs: this.definitionsOf(nc.doc),
         useOthers: s.sharedVariables,
         fromLine: nc.nested ? Infinity : lineIdx, // a cell's position in the note is not known, so the last definition applies
+        assumeConflicts,
       });
       return cv.empty ? null : cv;
     }
@@ -2327,13 +2625,21 @@ if (!obs) {
       return ws.getActiveViewOfType(obs.MarkdownView) || (latest instanceof obs.MarkdownView ? latest : null);
     }
 
-    async openVariable(row) {
+    // where is what getLeaf takes: false (this tab, unless it is pinned), "tab", "split" or "window".
+    async openVariable(row, where = false) {
       const file = this.app.vault.getAbstractFileByPath(row.path);
       if (!(file instanceof TFile)) return;
       const ws = this.app.workspace;
-      const leaf = this.variableNote()?.leaf || ws.getLeaf("tab");
+      const leaf = ws.getLeaf(where);
       await leaf.openFile(file, { active: true, eState: { line: row.line } });
       await ws.revealLeaf(leaf);
+    }
+
+    insertVariable(row) {
+      const editor = this.variableNote()?.editor;
+      if (!editor || (editor.cm && inCode(editor.cm.state, editor.cm.state.selection.main.head))) return;
+      this.picker.insert({ type: "variable", row }, { editor, start: editor.getCursor("from"), end: editor.getCursor("to"), browsing: true });
+      editor.focus();
     }
 
     // Browser and sidebar share the same rows and use the open note's unsaved text.
@@ -2353,7 +2659,11 @@ if (!obs) {
     applyStyle() {
       const s = this.settings;
       const b = document.body.style;
-      b.setProperty("--math-inline-variable-color", s.variableColor);
+      const hue = hueOf(s.variableColor);
+      this.hues = variableHues(hue ?? DEFAULT_HUE);
+      b.setProperty("--math-inline-hue", hue ?? DEFAULT_HUE);
+      if (hue == null) b.setProperty("--math-inline-chroma", "0"); // a gray pick stays gray
+      else b.removeProperty("--math-inline-chroma");
       const color = { muted: "var(--text-muted)", accent: "var(--text-accent)", custom: s.ghostCustomColor }[s.ghostColor];
       if (color) b.setProperty("--math-inline-ghost-color", color);
       else b.removeProperty("--math-inline-ghost-color"); // faint = theme default, overridable
@@ -2367,7 +2677,7 @@ if (!obs) {
           key: this.settings.acceptKey,
           run: (view) => {
             const p = view.plugin(this.ghost);
-            return p && p.hit ? accept(view, p.hit) : false;
+            return p && p.hit && !p.hit.conflict ? accept(view, p.hit) : false;
           },
         }])));
       }
@@ -2375,7 +2685,7 @@ if (!obs) {
     }
 
     async saveSettings() {
-      await this.saveData(this.settings);
+      await this.persist();
       this.applyStyle();
       this.rebuildKeymap();
       this.refreshEditors();
@@ -2388,4 +2698,6 @@ if (!obs) {
 }
 
 /* nosourcemap */
+/* nosourcemap */
+
 /* nosourcemap */

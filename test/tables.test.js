@@ -218,3 +218,12 @@ test("tableHasSummary", () => {
   const P = lines(...BASIC);
   assert.equal(tables.tableHasSummary(P.get, P.count, 2), false);
 });
+
+test("a summary menu title carries its result", () => {
+  const { tables } = require("../main.js");
+  const lines = ["| Item | Cost |", "| --- | --- |", "| a | $50 |", "| b | $4.70 |"];
+  const get = (n) => lines[n];
+  const table = tables.findTable(get, lines.length, 2);
+  assert.equal(tables.summaryTitle(get, table, "Sum", {}), "Sum · $54.70");
+  assert.match(tables.summaryTitle(get, table, "Std dev", {}), /^Std dev \(sample\) · \$/);
+});

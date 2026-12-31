@@ -19,7 +19,7 @@ math-inline/
 
 * `main.js` uses the modules Obsidian provides at runtime: `require("obsidian")`, `require("@codemirror/view")`, `require("@codemirror/state")`, and `require("@codemirror/language")`. Do not bundle them.
 * A `ViewPlugin` finds `<expression>=` or `<expression> equals` before the cursor on the current line and draws a `Decoration.widget` after the trigger.
-* The accept key (default `Tab`, set in settings) is bound with `Prec.highest`. It inserts the ghost text when one is present.
+* The accept key (default `Tab`, set in settings) is bound with `Prec.highest`. It inserts the faded result when one is present.
 * `evaluateBefore()` is a recursive-descent parser over a token list. It returns `null` for invalid input or non-finite results.
 * Number words are converted to values during tokenizing. The output is spelled out only when every number in the input was typed as a word. Whole results and decimals with up to 3 digits are spelled (`two point five`); longer decimals stay in digits (`SPELL_MAX_FRACTION` in `main.js`).
 * Variables live in the pure part of `main.js`: `scanDefinitions()` finds `name = expression` lines, `VariableIndex` holds them for every note, and `createVars()` resolves a name from a given line of a given note. The tokenizer turns a known name into one `var` token. The plugin half keeps the index current (`modify`, `create`, `delete`, `rename`), reads the open note from the editor text, and provides the `@` list (`EditorSuggest`) and the browse list.
@@ -42,7 +42,7 @@ The tests cover expressions, words, tables, variables, previews, and release not
 2. Reload Obsidian, or disable and re-enable the plugin.
 3. Test with `2+2=`, `12*(3+4)=`, `five plus five equals`, and `5 plus 5=`.
 4. Define `rent = 900`, then `rent = rent + 100`. Inspect both names on the second line (1000 on the left, 900 on the right). Check `rent * 12=` below them.
-5. Check the picker, browser, drag-copy on desktop, tap insertion on mobile, conflicts, and the sharing toggle.
+5. Check the picker, Variables pane, summary menu, Cmd/Ctrl+click, drag-copy on desktop, tap insertion on mobile, conflicts, and the sharing toggle.
 
 ## Releasing
 

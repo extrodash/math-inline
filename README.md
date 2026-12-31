@@ -8,13 +8,13 @@ five plus five =   →  ten  (ten shown faded; Tab inserts it)
 5 plus 5 =         →  10
 ```
 
-**0.2.4** adds variables across notes, live value previews, and a searchable variable browser. See the [changelog](CHANGELOG.md#024).
+**0.2.5** keeps variables out of ordinary prose and makes the pane, menus, and messages behave like the rest of Obsidian. See the [changelog](CHANGELOG.md#025).
 
 Inspired by the Solve plugin by liamriddell. This is an independent implementation with its own behavior.
 
 ## Features
 
-* Ghost text appears directly after `=`, `equals`, or `is` at the cursor. The `is` trigger can be turned off in settings.
+* A faded result appears directly after `=`, `equals`, or `is` at the cursor. The `is` trigger can be turned off in settings.
 * Supports `+ - * / ^ ( )`, decimals, unary minus, and postfix `%`.
 * Natural language math: `plus`/`add`, `minus`/`subtract`, `times`/`multiply`, `divided by`/`divide`/`over`, `squared`, `cubed`, `sqrt`, `cube root of`, and spelled-out numbers such as `twenty-five`, `two hundred and five`, `negative five`, and `three point five`.
 * Word answers: when every number in the expression is typed as a word, the result is spelled out (`five plus five` → `ten`, `five divided by two` → `two point five`). Mixed input, decimals longer than 3 digits, and currencies show digits.
@@ -47,25 +47,25 @@ Then enable the plugin as above.
 
 ## Usage
 
-After an update, Math Inline shows **What’s New** once. Use **Math Inline: What’s New** to reopen the release notes, or turn off **Show what’s new after updates** in Behavior settings.
+After an update, Math Inline shows a small notice; click it to read what changed. Use **Math Inline: Show release notes** to reopen the notes, or turn off **Show what’s new after updates** in settings.
 
 1. Type an expression followed by `=` or `equals`, for example `2+2=` or `five plus five equals`.
 2. A faded result appears after the trigger.
-3. Press **Tab**, click or tap the result to insert it, or keep typing to dismiss it. Turn off **Show results inline** to hide answers without disabling variables or table summaries.
+3. Press **Tab**, click or tap the result to insert it, or keep typing to dismiss it. Turn off **Show results inline** to hide results without disabling variables or table summaries.
 
 ### Variables
 
 1. Start a line with a name, `=` (or `is`), and a value or equation: `rent = 1200 + 300`. A table works too: names in the first column, values in the next.
 2. In any note, use the name: `rent * 12=` shows `18000`.
-3. Place the cursor on a highlighted name to inspect its value. On desktop, drag a name to copy it. Adjust **Highlight variables** and **Variable color** in settings.
-4. Type `@` or run **Math Inline: Insert variable…** to pick a name. If the closest notes disagree, choose the value you want.
-5. Run **Math Inline: Browse variables…** to see this note’s variables first and jump to their definitions.
-6. Run **Math Inline: Open Variables pane** for the same searchable list in the right sidebar. Values update as you type, and clicking a row opens its definition in the editor.
+3. Place the cursor on or hover over a colored name to inspect its value. **Cmd/Ctrl+click** a name to go to its definition. On desktop, drag a name to copy it.
+4. Type `@` or run **Math Inline: Insert variable…** to pick a name. If the closest notes disagree, the line says so where the result would be; click it to choose.
+5. Run **Math Inline: Go to variable definition…** to search every definition, this note’s first.
+6. Run **Math Inline: Show variables** for a sidebar list grouped by note. Click a row to open its definition, drag it into a note, or right-click for more.
 
 ## Limitations
 
-* With **Use variables from other notes** on (the default), the plugin reads Markdown files in your vault locally to find definitions. Turn it off to limit lookup and browsing to the current note.
-* Ghost text is skipped inside fenced code blocks, inline code, YAML frontmatter, and LaTeX math.
+* With **Use variables from other notes** on (the default), the plugin reads Markdown files in your vault locally to find definitions. Obsidian’s excluded files are skipped (reload the plugin after changing that list). Turn it off to limit lookup and browsing to the current note.
+* Results are skipped inside fenced code blocks, inline code, YAML frontmatter, and LaTeX math.
 * The automated tests cover math, variables, preview ranges, and table summaries. Check the editor interactions on your device before relying on them.
 
 ## Development

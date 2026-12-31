@@ -93,3 +93,59 @@ test("inserting a name adds space only next to name characters", () => {
   assert.equal(engine.spacedName("rent", "(", ")"), "rent");
   assert.equal(engine.spacedName("rent", "", "é"), "rent ");
 });
+
+test("a name from another note is only a variable where the line does math with it", () => {
+  const prose = ["rice is on the list", "buy rice today", "- rice", "a **rice** bowl", "see [[rice]] = 2", "(rice)"];
+  const math = ["rice", "rice * 2", "2 + rice", "rice = ", "total rice equals", "rice - 1", "2*rice*3"];
+  const { tokens } = page([...prose, ...math].join("\n"), { "A.md": "rice = 4" });
+  assert.deepEqual(tokens(0), []);
+  assert.deepEqual(tokens(1), []);
+  assert.equal(tokens(2).length, 0);
+  assert.deepEqual(tokens(3), []);
+  assert.deepEqual(tokens(4), []);
+  for (let n = prose.length; n < prose.length + math.length; n++) assert.equal(tokens(n).length, 1, math[n - prose.length]);
+});
+
+test("a note's own names are colored in its sentences, and references know where they lead", () => {
+  const { tokens } = page("rent = 5\nthe rent went up", { "A.md": "fee = 1" });
+  assert.deepEqual(tokens(1)[0].target, { path: "Here.md", line: 0 });
+});
+
+test("everyday words are never names, and only = earns a warning", () => {
+  for (const w of ["this", "that", "it", "you", "other"]) assert.equal(engine.parseDefinition(w + " = 5"), null, w);
+  assert.ok(engine.parseDefinition("this month = 5"));
+  assert.ok(engine.parseDefinition("other income = 5"));
+  const { warnings } = page("This is 5\nthat = 3");
+  assert.deepEqual([...warnings.keys()], [1]);
+});
+
+test("a definition that already shows its value needs no bubble", () => {
+  const quiet = (text) => !!page(text).tokens(0)[0].quiet;
+  assert.ok(quiet("rent = 1500"));
+  assert.ok(quiet("rent = $1,200"));
+  assert.ok(quiet("total = 2 + 3 = 5"));
+  assert.ok(!quiet("rent = 1200 + 300"));
+  assert.ok(!quiet("part = 1 / 3"));
+});
+
+test("hues start at the chosen color and leave out red, orange and amber", () => {
+  const blue = engine.hueOf("#3984e6");
+  assert.ok(Math.abs(blue - 257) <= 1, String(blue));
+  for (const base of [blue, 0, 45, 99, 200, 359]) {
+    const hues = engine.variableHues(base);
+    assert.equal(new Set(hues).size, 10);
+    assert.ok(hues.every((h) => h >= 100 && h < 360));
+  }
+  assert.equal(engine.variableHues(blue)[0], blue);
+  assert.equal(engine.hueOf("#888888"), null);
+});
+
+test("a conflict can be told apart from a line that has no result anyway", () => {
+  const notes = { "A.md": "rate = 5", "B.md": "rate = 6" };
+  const index = new engine.VariableIndex();
+  for (const [path, text] of Object.entries(notes)) index.set(path, engine.scanDefinitions(text));
+  const settled = engine.createVars({ index, localPath: "Here.md", assumeConflicts: true });
+  const ask = (text) => engine.evaluateBefore(text, { vars: settled.vars, assumeConflicts: true });
+  assert.equal(ask("rate * 2"), "10");
+  assert.equal(ask("the rate"), null);
+});
