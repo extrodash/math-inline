@@ -8,7 +8,7 @@ five plus five =   →  ten  (ten shown faded; Tab inserts it)
 5 plus 5 =         →  10
 ```
 
-**0.2.5** keeps variables out of ordinary prose and makes the pane, menus, and messages behave like the rest of Obsidian. See the [changelog](CHANGELOG.md#025).
+**0.2.6** fixes two plugin review warnings in the styles. See the [changelog](CHANGELOG.md#026).
 
 Inspired by the Solve plugin by liamriddell. This is an independent implementation with its own behavior.
 

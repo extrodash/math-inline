@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.6
+
+Fixes
+
+* Warnings and conflicts keep their dotted underline, now drawn in a way every supported Obsidian version handles.
+* The hover bubble is styled without a slow CSS selector.
+
 ## 0.2.5
 
 Variables stay out of your prose

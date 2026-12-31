@@ -54,8 +54,12 @@
 .math-inline-warning,
 .math-inline-conflict {
   color: var(--text-warning, var(--color-orange));
-  text-decoration: underline dotted;
-  text-underline-offset: 0.18em;
+  border-bottom: 1px dotted;
+}
+
+/* In the suggestion lists the title is a block, so keep the dots under the name only. */
+.suggestion-title.math-inline-conflict {
+  display: inline-block;
 }
 
 .math-inline-ghost.math-inline-ghost-conflict {
@@ -79,7 +83,7 @@
 }
 
 /* The hover wrapper draws no box of its own. */
-.cm-tooltip.cm-tooltip-hover:has(> .math-inline-inspect) {
+.cm-tooltip.cm-tooltip-hover.math-inline-hover {
   border: none;
   background: transparent;
 }
